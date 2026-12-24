@@ -2,3 +2,5 @@ __pycache__/
 .pytest_cache/
 *.db3
 *.db3.zstd
+*.mcap
+*.mcap.zstd

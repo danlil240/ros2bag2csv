@@ -543,11 +543,11 @@ function showStart(folder) {
   document.title = 'ros2bag2csv';
   $('path').textContent = '';
   $('other').hidden = true;
-  const input = el('input', {type: 'text', class: 'mono', placeholder: 'Path of a bag folder or a .db3 file', 'aria-label': 'Path of the bag', spellcheck: 'false'});
+  const input = el('input', {type: 'text', class: 'mono', placeholder: 'Path of a bag folder, a .db3 or an .mcap file', 'aria-label': 'Path of the bag', spellcheck: 'false'});
   const list = folderList(openBag);
   const known = recent.get();
   $('main').replaceChildren(el('div', {class: 'start'},
-    el('div', {class: 'notices'}), el('h1', {}, 'Open a bag'), el('p', {class: 'dim'}, host ? 'Choose one below, or drop it on this window. ' : '', 'Recordings are never changed. Damaged bags are repaired in a temporary copy.'),
+    el('div', {class: 'notices'}), el('h1', {}, 'Open a bag'), el('p', {class: 'dim'}, host ? 'Choose one below, or drop it on this window. ' : '', 'Recordings are never changed. Damaged bags are repaired without touching the original.'),
     el('form', {onsubmit: e => { e.preventDefault(); if (input.value.trim()) openBag(input.value); }}, input, el('button', {class: 'button main', 'data-idle': true}, 'Open')),
     list,
     known.length ? el('div', {class: 'recent'}, el('h2', {}, 'Opened before'), known.map(p => el('button', {class: 'entry bag', onclick: () => openBag(p)}, icon('bag'), el('span', {class: 'name mono'}, p), el('span'), el('span')))) : null));
@@ -612,11 +612,12 @@ function bagNotices() {
   const bag = app.bag, out = [];
   const save = label => el('button', {class: 'button', 'data-idle': true, onclick: recover}, label);
   if (bag.damage.length) {
-    out.push(notice('warn', 'This bag is damaged. You are looking at a repaired copy' + (bag.lost ? ', and some messages are lost.' : '. Nothing was lost.'),
+    out.push(notice('warn', 'This bag is damaged. You are looking at a repaired copy' + (bag.lost ? ', and some messages are lost or damaged.' : '. Nothing was lost.'),
       [...bag.damage, ...bag.repair], [save('Save the repaired bag')]));
   } else if (bag.notes.length) {
     out.push(notice('', 'The recording was not closed properly', bag.notes, [save('Save a clean copy')]));
   }
+  if (bag.remarks.length) out.push(notice('', bag.remarks[0], bag.remarks.slice(1)));
   if (bag.metadata.length) {
     out.push(notice('warn', bag.metadata[0], bag.metadata.slice(1), [el('button', {class: 'button', 'data-idle': true, onclick: rebuild}, 'Rebuild metadata.yaml')]));
   }
@@ -633,7 +634,7 @@ async function rebuild() {
   tell('good', job.result.file ? 'Wrote ' + job.result.file + (job.result.backup ? '. The old file was kept as ' + job.result.backup + '.' : '') : 'metadata.yaml is already correct.');
 }
 async function recover() {
-  const out = await askFolder('Save the repaired bag', 'A new folder with clean .db3 files and a matching metadata.yaml, ready for ros2 bag play.', app.bag.repaired_out, 'Save', true);
+  const out = await askFolder('Save the repaired bag', 'A new folder with clean files and a matching metadata.yaml, ready for ros2 bag play.', app.bag.repaired_out, 'Save', true);
   if (!out) return;
   const job = await run('recover', {out});
   if (!job) return;

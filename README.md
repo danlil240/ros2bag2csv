@@ -2,7 +2,7 @@
 
 # ros2bag2csv
 
-Exports ROS 2 `.db3` bags to CSV or JSON Lines, repairs damaged bags and rebuilds `metadata.yaml`.
+Exports ROS 2 bags (`.mcap` and `.db3`) to CSV or JSON Lines, repairs damaged bags and rebuilds `metadata.yaml`.
 
 The script needs only Python: no ROS, no pip packages, and no source of custom message types. It is written for Python 3.8 or newer and tested on Linux with 3.10, 3.12 and 3.14. Recordings are never changed: repairs are written to a new folder.
 
@@ -23,7 +23,7 @@ git clone https://github.com/danlil240/ros2bag2csv.git
 It installs for your user only:
 
 - the command `ros2bag2csv`, in `~/.local/bin`
-- the app with its icon in the app menu, and under "Open with" for `.db3` files
+- the app with its icon in the app menu, and under "Open with" for `.db3` and `.mcap` files
 - a [skill](skills/ros2bag2csv/SKILL.md) that teaches AI agents to use the command, in `~/.agents/skills` (Codex, OpenCode, Cursor and others) and `~/.claude/skills` (Claude Code)
 
 | Command | What it does |
@@ -43,7 +43,7 @@ You can also use it without installing, as shown below.
 python3 ros2bag2csv_app.py
 ```
 
-`install.sh` adds it to the app menu. After that, a double-click on a `.db3` file opens it in the app too.
+`install.sh` adds it to the app menu. After that, a double-click on a `.db3` or `.mcap` file opens it in the app too.
 
 To add only the menu entry, without the command and the skill, use `python3 ros2bag2csv_app.py --install`. `--uninstall` removes it again. This entry points to the project folder, so run `--install` again if you move it.
 
@@ -53,7 +53,7 @@ What you can do in the window:
 
 - **Timeline:** every topic has a strip that shows when messages were recorded, so gaps stand out. Drag across it to export only a part.
 - **Messages:** click a topic to step through its messages, see images and plot any number over time.
-- **Damaged bags:** they are repaired in a temporary copy when you open them, and the window says what was lost. "Save the repaired bag" writes a clean copy that ROS 2 can play.
+- **Damaged bags:** they are repaired when you open them, without touching the original, and the window says what was lost. "Save the repaired bag" writes a clean copy that ROS 2 can play.
 - **Custom types:** if a layout had to be guessed, click the topic and choose "Name the fields". The names are stored as `.msg` files in `<bag>_definitions` next to the bag, and they are used again the next time. In the terminal, pass that folder with `--msgs`.
 - **Export:** the window shows the same export as a command, for scripts.
 
@@ -107,13 +107,13 @@ What do you want to do?
 
 ## Commands
 
-`BAG` is a bag folder, a `.db3` file or a compressed `.db3.zstd` file.
+`BAG` is a bag folder, a `.db3` or `.mcap` file, or one of them compressed as `.zstd`.
 
 | Command | What it does |
 |---|---|
 | `ros2bag2csv.py info BAG` | Topics, times, health. `--check` reads every message. |
 | `ros2bag2csv.py export BAG` | One CSV per topic in `<bag>_export`. |
-| `ros2bag2csv.py recover BAG` | Writes a clean copy of a damaged bag to `<bag>_recovered`, with `metadata.yaml`. |
+| `ros2bag2csv.py recover BAG` | Writes a clean copy of a damaged bag to `<bag>_recovered`, in the same format and with `metadata.yaml`. |
 | `ros2bag2csv.py metadata BAG` | Rebuilds `metadata.yaml` in the bag folder. A wrong old one is kept as `.bak`. |
 
 Some exports:
@@ -142,7 +142,7 @@ python3 ros2bag2csv.py export my_run -f jsonl --binary skip -o out
 For each topic the first definition that fits the recorded bytes is used, in this order:
 
 1. folders given with `--msgs` (`.msg`, `.srv`, `.action` or `.idl`; a whole workspace works)
-2. definitions stored in the bag (ROS 2 Iron and newer)
+2. definitions stored in the bag (`.mcap` files, and `.db3` files from ROS 2 Iron and newer)
 3. built-in definitions of the standard ROS 2 packages, for Foxy up to today
 4. an installed ROS 2
 
@@ -165,7 +165,9 @@ Guessing has limits, so check the result:
 
 ## Damaged bags
 
-`export` repairs a temporary copy by itself. `recover` writes a clean bag that ROS 2 can play. The repair reads the database pages directly, so it also works when SQLite refuses the file:
+`export` works with what can be saved by itself. `recover` writes a clean bag that ROS 2 can play.
+
+For `.db3` files the repair reads the database pages directly, so it also works when SQLite refuses the file:
 
 - the file is cut off, or parts are zeros or garbage
 - the start of the file, the topic table or the index is destroyed
@@ -174,7 +176,15 @@ Guessing has limits, so check the result:
 
 If the topic table is lost, names and types come from `metadata.yaml` or the other files of the bag. Otherwise standard types are recognized from the data and the topic is called `/unknown_topic_3`.
 
-The `.db3` format has no checksums. Garbage inside the bytes of a message cannot be recognized if the values are still possible ones, so be careful with single odd values from a damaged file.
+For `.mcap` files it looks for every message that is still complete:
+
+- the file is cut off, for example because the recorder crashed or the disk was full
+- parts are zeros or garbage; if the recording is compressed, the damaged block is lost from there on
+- the index is destroyed or missing
+
+ROS 2 collects `.mcap` data in blocks of about 0.8 MB and writes a block when it is full. After a crash the last block was never written, so nothing can bring it back. With only small messages that can be many seconds. The file does not say how much is missing, and then the tool says so too.
+
+Garbage inside the bytes of a message cannot be recognized if the values are still possible ones, so be careful with single odd values from a damaged file. `.db3` files have no checksums. `.mcap` files can have them, but ROS 2 leaves them out by default. Where a block has one, the tool checks it when it reads the block and says if some values may be wrong. `info --check` also checks a checksum of the whole recording.
 
 ## Exit codes
 
@@ -182,12 +192,16 @@ The `.db3` format has no checksums. Garbage inside the bytes of a message cannot
 |---|---|
 | 0 | done, complete |
 | 1 | error, nothing useful was written |
-| 3 | done, but something is missing: lost messages, a repaired file, or raw bytes where no layout was found |
+| 3 | done, but something is missing: lost messages, a repaired file, topics that are not ROS 2 data, or raw bytes where no layout was found |
 | 130 | stopped with Ctrl-C; unfinished files end in `.part` |
 
 ## Not supported
 
-`.mcap` bags are recognized and refused. Compressed bags need Python 3.14, the `zstandard` package or the `zstd` program.
+- Topics in an `.mcap` file that are not ROS 2 data, such as JSON or Protobuf. They are named and left out, and an export of all topics then ends with code 3.
+- Attachments in `.mcap` files. They are mentioned, but not exported.
+- Turning `.db3` into `.mcap` or back. `ros2 bag convert` does that.
+
+Zstandard compression needs Python 3.14, the `zstandard` package or the `zstd` program. LZ4, which ROS 2 uses only on request, needs the `lz4` package or program.
 
 ## Tests
 
@@ -197,6 +211,6 @@ python3 -m pytest tests
 
 The tests of the app run on an invisible screen and need `xvfb`; without it they are skipped.
 
-With a ROS 2 installation sourced, `tests/test_against_ros.py` also compares the decoder with ROS itself for every installed message type.
+With a ROS 2 installation sourced, `tests/test_against_ros.py` also compares the decoder with ROS itself for every installed message type, and `tests/test_mcap_against_ros.py` exchanges `.mcap` bags with it in both directions.
 
 The built-in layouts (field names and types only) come from the Apache-2.0 and BSD licensed packages at [github.com/ros2](https://github.com/ros2).

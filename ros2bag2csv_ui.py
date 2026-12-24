@@ -77,11 +77,11 @@ def explain(error):
 # ---------------------------------------------------------------------------------------------
 
 def databases(folder):
-    """Sizes and times of the .db3 files in a folder."""
+    """Sizes and times of the bag files in a folder."""
     found = []
     with contextlib.suppress(OSError), os.scandir(str(folder)) as entries:
         for entry in entries:
-            if re.search(r'\.db3(\.zstd?)?$', entry.name):
+            if core.BAG_FILE.search(entry.name):
                 with contextlib.suppress(OSError):
                     if entry.is_file():
                         found.append(entry.stat())
@@ -100,7 +100,7 @@ def list_folder(text):
             continue
         try:
             is_folder = path.is_dir()
-            parts = databases(path) if is_folder else [path.stat()] if re.search(r'\.db3(\.zstd?)?$', path.name) else []
+            parts = databases(path) if is_folder else [path.stat()] if core.BAG_FILE.search(path.name) else []
         except OSError:
             continue
         if parts:
@@ -109,7 +109,7 @@ def list_folder(text):
         elif is_folder:
             entries.append({'name': path.name, 'path': str(path), 'kind': 'folder', 'folder': True})
     files = [e['name'] for e in entries if not e['folder']]
-    is_bag = bool(files) and ((folder / 'metadata.yaml').is_file() or len(files) > 1 and len({re.sub(r'_\d+\.db3.*$', '', n) for n in files}) == 1)
+    is_bag = bool(files) and ((folder / 'metadata.yaml').is_file() or len(files) > 1 and core.one_recording(files))
     entries.sort(key=lambda e: core.natural_key(Path(e['name'])))
     if not is_bag:
         entries.sort(key=lambda e: -e.get('changed', 0))  # bags first, the newest on top
@@ -393,7 +393,7 @@ class Session:
         return {
             'path': str(self.path), 'name': bag.name, 'files': [f.path.name for f in bag.files], 'size': bag.size, 'messages': bag.count,
             'start': core.iso_time(bag.start) if bag.count else '', 'seconds': (bag.end - bag.start) / core.NS, 'distro': bag.distro,
-            'notes': [n for f in bag.files for n in f.notes], 'damage': damage, 'repair': core.repair_summary(bag), 'lost': core.has_losses(bag),
+            'notes': [n for f in bag.files for n in f.notes if n not in f.remarks], 'remarks': [n for f in bag.files for n in f.remarks] + bag.conflicts(), 'damage': damage, 'repair': core.repair_summary(bag), 'lost': core.has_losses(bag),
             'checked': self.checked, 'metadata': [] if damage else core.metadata_problems(bag), 'topics': topics, 'definitions': self.msgs,
             'out': str(core.fresh_folder(bag.name + '_export', self._beside())),
             'repaired_out': str(core.fresh_folder(bag.name + '_recovered', self._beside()))}
@@ -670,7 +670,7 @@ class Session:
         words += [] if guess else ['--no-guess']
         words += ['--force'] if force else []
         options = core.Options(out, topics, tuple(f for f in FORMATS if f in formats), first, last, binary, array_columns, bool(force),
-                               self.library, bool(guess))
+                               self.library, bool(guess), core.missed_topics(bag, [t.name for t in topics] if '-t' in words else None, others if '-x' in words else ()))
         return options, core.shell_command(words[1:])
 
     def export(self, options, command):
@@ -837,7 +837,7 @@ def make_server(port=PORT):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='ros2bag2csv_ui.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('bag', nargs='?', metavar='BAG', help='bag folder or .db3 file to open')
+    parser.add_argument('bag', nargs='?', metavar='BAG', help='bag folder, .db3 file or .mcap file to open')
     parser.add_argument('--port', type=int, default=PORT, help='default: %d, or the next free one' % PORT)
     parser.add_argument('--no-browser', action='store_true', help='only print the address')
     args = parser.parse_args(argv)

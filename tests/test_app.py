@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
-from bagkit import pose_bag
+from bagkit import pose_bag, pose_mcap
 
 pytestmark = pytest.mark.filterwarnings('ignore::DeprecationWarning')
 SCRIPT = Path(__file__).resolve().parent.parent / 'ros2bag2csv_app.py'
@@ -156,6 +156,13 @@ def test_a_bag_opens_in_a_native_window(app, tmp_path):
     assert app.js("getComputedStyle(document.querySelector('.top')).display") == 'none'  # the window has a title bar already
 
 
+def test_an_mcap_bag_opens_in_a_native_window(app, tmp_path):
+    pose_mcap(tmp_path / 'run' / '0_run_2026_12_24-15_10_58.mcap', count=30)
+    window = app.start(tmp_path / 'run' / '0_run_2026_12_24-15_10_58.mcap')
+    app.until(lambda: window.header.get_title() == 'run')
+    assert '60 messages' in app.see("document.querySelector('.facts').innerText") and '/robot/pose' in app.see("document.querySelector('main').innerText")
+
+
 def test_without_a_bag_the_start_page_is_shown(app):
     window = app.start()
     assert app.see("document.querySelector('.start h1')?.textContent") == 'Open a bag'
@@ -191,7 +198,10 @@ def test_a_bag_that_cannot_be_opened_is_explained(app, tmp_path):
 @pytest.mark.parametrize('names, given, opened', [
     (['run/run_0.db3', 'run/metadata.yaml'], 'run/run_0.db3', 'run'), (['run/run_0.db3', 'run/run_1.db3'], 'run/run_1.db3', 'run'),
     (['run/run_0.db3'], 'run/run_0.db3', 'run'), (['run/run_0.db3'], 'run', 'run'), (['all/a.db3', 'all/b.db3'], 'all/b.db3', 'all/b.db3'),
-    (['all/a.db3'], 'all/a.db3', 'all/a.db3'), ([], 'gone.db3', 'gone.db3')])
+    (['all/a.db3'], 'all/a.db3', 'all/a.db3'), ([], 'gone.db3', 'gone.db3'),
+    (['run/0_run_2026_12_24-15_10_58.mcap'], 'run/0_run_2026_12_24-15_10_58.mcap', 'run'), (['run/run_0.mcap', 'run/metadata.yaml'], 'run/run_0.mcap', 'run'),
+    (['run/0_x_2026_12_24-15_10_58.mcap', 'run/1_x_2026_12_24-15_11_58.mcap'], 'run/1_x_2026_12_24-15_11_58.mcap', 'run'),
+    (['all/a.mcap', 'all/b.mcap'], 'all/a.mcap', 'all/a.mcap')])
 def test_a_file_of_a_bag_opens_the_whole_bag(screen, tmp_path, names, given, opened):
     for name in names:
         (tmp_path / name).parent.mkdir(exist_ok=True)
@@ -321,6 +331,8 @@ def test_the_app_menu_entry(screen, tmp_path):
     words = GLib.shell_parse_argv(info.get_commandline())[1]
     assert words == [sys.executable, str(SCRIPT), '%F'] and info.get_name() == 'ros2bag2csv'
     assert 'inode/directory' not in info.get_supported_types()  # it must never become the app that opens folders
+    kinds = next(p for p in written if p.suffix == '.xml').read_text()
+    assert all(kind in kinds for kind in info.get_supported_types()) and '*.db3' in kinds and '*.mcap' in kinds
     assert info.get_icon().to_string() + '.svg' in [p.name for p in written]
     screen.install(tmp_path)  # again does no harm
     assert sorted(screen.uninstall(tmp_path)) == sorted(written)

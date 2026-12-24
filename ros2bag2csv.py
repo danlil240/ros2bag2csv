@@ -4,6 +4,7 @@
   ros2bag2csv.py [BAG]                   guided mode: asks what to do
   ros2bag2csv.py info     BAG            what is in the bag, and is it healthy
   ros2bag2csv.py export   BAG            one CSV (or JSONL) file per topic
+  ros2bag2csv.py export --all FOLDER     the same for every bag in a folder and its subfolders
   ros2bag2csv.py recover  BAG            write a clean copy of a damaged bag
   ros2bag2csv.py metadata BAG            rebuild a missing or broken metadata.yaml
 
@@ -18,8 +19,10 @@ import contextlib
 import copy
 import csv
 import datetime
+import errno
 import fnmatch
 import glob
+import hashlib
 import heapq
 import io
 import itertools
@@ -35,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.parse
 import zlib
 from decimal import Decimal, InvalidOperation
@@ -48,6 +52,10 @@ NS = 10 ** 9
 
 class BagError(Exception):
     """A problem the user can act on. Shown without a traceback."""
+
+
+class Stopped(Exception):
+    """The user stopped the work, through Progress.watch."""
 
 
 class DecodeError(Exception):
@@ -296,6 +304,20 @@ class DictSource:
         return self.types.get(name)
 
 
+def definition_files(root):
+    """The interface files below a folder, or the file itself."""
+    return [root] if root.is_file() else sorted(p for e in ('idl', 'msg', 'srv', 'action') for p in root.rglob('*.' + e))
+
+
+def definitions_digest(path):
+    """A short text that changes when one of the interface files below a folder does."""
+    digest = hashlib.sha256()
+    with contextlib.suppress(OSError):  # whoever reads the definitions says what is wrong
+        for p in definition_files(Path(path)):
+            digest.update(('%s\0' % '/'.join(p.parts[-3:])).encode('utf-8', 'surrogateescape') + hashlib.sha256(p.read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
 class FolderSource:
     """All interface files below a folder (a workspace, a package, a git clone) or a single file."""
 
@@ -306,7 +328,7 @@ class FolderSource:
         self.label = 'your files'
         self.types = {}
         self.loose = {}
-        files = [root] if root.is_file() else sorted(p for e in ('idl', 'msg', 'srv', 'action') for p in root.rglob('*.' + e))
+        files = definition_files(root)
         for p in files:
             kind = p.suffix[1:]
             text = p.read_text('utf-8', 'replace')
@@ -804,6 +826,17 @@ def plural(n, word):
     return '%s %s%s' % (format(n, ','), word, '' if n == 1 else 's')
 
 
+def explain(error):
+    """An error as a sentence."""
+    if isinstance(error, OSError) and error.strerror:
+        return '%s%s.' % (error.strerror, ': %s' % error.filename if error.filename else '')
+    if isinstance(error, sqlite3.Error):
+        return 'The bag could not be read (SQLite says "%s").' % error
+    if isinstance(error, MemoryError):
+        return 'There is not enough memory for this.'
+    return str(error) or type(error).__name__
+
+
 # ---------------------------------------------------------------------------------------------
 # Terminal output
 # ---------------------------------------------------------------------------------------------
@@ -856,7 +889,7 @@ class Progress:
     pause = 0.1   # seconds between two updates
 
     def __init__(self, label, total, unit='messages'):
-        self.label, self.total, self.unit = label, max(1, total), unit
+        self.label, self.total, self.unit = label, None if total is None else max(1, total), unit  # total None: nobody knows how much there is
         self.begin = self.last = time.monotonic()
         self.live = Progress.watch is None and sys.stderr is not None and sys.stderr.isatty()
 
@@ -866,7 +899,10 @@ class Progress:
             return
         self.last = now
         if Progress.watch:
-            return Progress.watch(self.label, done, self.total, self.unit)
+            return Progress.watch(self.label, done, self.total or 0, self.unit)
+        if self.total is None:
+            sys.stderr.write('\r  %s  %s %s' % (self.label, format(done, ','), self.unit))
+            return sys.stderr.flush()
         share = min(1.0, done / self.total)
         spent = now - self.begin
         left = spent / share - spent if share > 0.01 and spent > 1 else None
@@ -1831,6 +1867,11 @@ class McapReader:
         return bytes(buf[at:stop])
 
 
+def not_ros(topics, where=''):
+    """Says which topics are missing because they are not ROS 2 data: [(name, encoding)]"""
+    return '%s%s %s not ROS 2 data and left out: %s' % (plural(len(topics), 'topic'), where and ' in ' + where, 'is' if len(topics) == 1 else 'are', ', '.join('%s (%s)' % t for t in topics))
+
+
 class McapFile(DbFile):
     """One .mcap file. It looks like a .db3 file to the rest of the program: an index in a temporary database lists the
     messages, and their data is read from the .mcap file when a query asks for it."""
@@ -2002,8 +2043,7 @@ class McapFile(DbFile):
         attachments = sum(kind == M_ATTACHMENT for kind, _, _ in reader.others)
         self.remarks = []
         if self.left_out:
-            self.remarks.append('%s in %s not ROS 2 data and left out: %s' % (
-                plural(len(self.left_out), 'topic'), self.path.name + (' is' if len(self.left_out) == 1 else ' are'), ', '.join('%s (%s)' % t for t in self.left_out)))
+            self.remarks.append(not_ros(self.left_out, self.path.name))
         if attachments:
             self.remarks.append('%s has %s. This tool does not export attachments.' % (self.path.name, plural(attachments, 'attachment')))
         self.notes += self.remarks
@@ -2211,7 +2251,7 @@ def bag_files(path):
     if not found:
         inside = sorted({p.parent for p in path.glob('*/*') if BAG_FILE.search(p.name)})
         if inside:
-            raise BagError('%s holds %s. Choose one of them:\n%s' % (path, plural(len(inside), 'bag'), '\n'.join('  %s' % p for p in inside)))
+            raise BagError('%s holds %s. Choose one of them, or export them all with "export --all":\n%s' % (path, plural(len(inside), 'bag'), '\n'.join('  %s' % p for p in inside)))
         raise BagError('No .db3 files and no .mcap files in %s.' % path)
     meta = path / 'metadata.yaml'
     kinds = {BAG_FILE.search(n).group(1) for n in found}
@@ -2242,6 +2282,8 @@ class Bag:
         listed = [Path(str(p)).name for p in self.metadata.get('relative_file_paths') or []]
         paths.sort(key=lambda p: listed.index(p.name) if p.name in listed else len(listed))
         self.absent = [n for n in listed if n not in {p.name for p in paths}]
+        stats = [p.stat() for p in paths]  # before reading: what is added later is not part of an export
+        self.origin = {'bag': os.path.abspath(str(self.root)), 'bag_bytes': sum(s.st_size for s in stats), 'bag_changed': max((s.st_mtime for s in stats), default=0)}
         self.files = [open_file(p, self.workspace) for p in paths]
         self._merge()
         if self.left_out and not any(f.topics or f.stats for f in self.files):
@@ -3812,10 +3854,56 @@ class Options:
     """What to export and how. The defaults are the defaults of the command line."""
 
     def __init__(self, out_dir, topics=None, formats=('csv',), start=None, end=None, binary='files', array_columns=32, force=False,
-                 library=None, guess=True, left_out=None):
+                 library=None, guess=True, settings=None, left_out=None):
         self.out_dir, self.topics, self.formats, self.start, self.end = Path(out_dir), topics, formats, start, end
         self.binary, self.array_columns, self.force, self.library, self.guess = binary, array_columns, force, library, guess
+        self.settings = settings  # what the user asked for, see Choices.record(). It is written into the report
         self.left_out = left_out  # topics that are missing because they are not ROS 2 data. None: all of them, if all topics are exported
+
+
+class Choices:
+    """What to export and how, before the bag is known: the options of the command line."""
+
+    def __init__(self, formats=('csv',), topics=None, exclude=None, start=None, end=None, binary='files', array_columns=32, guess=True, msgs=()):
+        self.formats, self.topics, self.exclude, self.start, self.end = tuple(formats), topics, exclude, start, end
+        self.binary, self.array_columns, self.guess, self.msgs = binary, array_columns, guess, [os.path.abspath(os.path.expanduser(str(m))) for m in msgs]
+        self.digests = {}  # of the folders with definitions, because a workspace can be large
+
+    def record(self):
+        """The choices as they are written into the report. Two exports of a bag with the same_settings() have the same content."""
+        for path in self.msgs:
+            self.digests.setdefault(path, definitions_digest(path))
+        return {'topics': list(self.topics) if self.topics else 'all', 'exclude': list(self.exclude or ()), 'formats': sorted(set(self.formats)),
+                'start': self.start, 'end': self.end, 'binary': self.binary, 'array_columns': self.array_columns, 'guess': self.guess,
+                'definitions': {path: self.digests[path] for path in self.msgs}}
+
+    def options(self, bag, out, force=False, missing=None):
+        return Options(out, select_topics(bag, self.topics, self.exclude, missing), self.formats, parse_time(self.start, bag), parse_time(self.end, bag),
+                       self.binary, self.array_columns, force, Library(self.msgs, bag.definitions()), self.guess, self.record(),
+                       missed_topics(bag, self.topics, self.exclude))
+
+
+def same_settings(one, other, but=()):
+    """Compares two records. Where definitions are does not matter, only what they say."""
+    def plain(record):
+        found = record.get('definitions')
+        return {k: v for k, v in dict(record, definitions=list(found.values()) if isinstance(found, dict) else found).items() if k not in but}
+    return plain(one) == plain(other)
+
+
+REPORT = 'export_report.json'  # of a finished export. While one runs, REPORT + '.part' says from which bag it is
+
+
+def write_whole(path, text):
+    """Writes a text file that is complete or not there at all."""
+    new = path.with_name(path.name + '.new')
+    try:
+        new.write_bytes(text.encode('utf-8', 'backslashreplace'))  # a file name need not be text. In JSON this is a valid escape
+        os.replace(str(new), str(path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            new.unlink()
+        raise
 
 
 def file_stems(topics):
@@ -3833,17 +3921,25 @@ def file_stems(topics):
     return stems
 
 
-def select_topics(bag, include, exclude=()):
-    """Topics whose name matches a name or a pattern such as /camera/*"""
+def matches(name, pattern):
+    """Is this the topic with this name, or one of those that a pattern such as /camera/* means?"""
+    return name in (pattern, '/' + pattern) or fnmatch.fnmatchcase(name, pattern)
+
+
+def select_topics(bag, include, exclude=(), missing=None):
+    """Topics whose name matches a name or a pattern such as /camera/*. Patterns without a topic are an error, or go into the list missing."""
     topics = list(bag.topics.values())
     if include:
         chosen = []
         for pattern in include:
-            hits = [t for t in topics if t.name == pattern or t.name == '/' + pattern or fnmatch.fnmatchcase(t.name, pattern)]
-            other = [t for t in bag.left_out if fnmatch.fnmatchcase(t[0], pattern)]
+            hits = [t for t in topics if matches(t.name, pattern)]
+            other = [t for t in bag.left_out if matches(t[0], pattern)]
             if not hits and other:
-                raise BagError('%s is not ROS 2 data (it is stored as %s), so it cannot be exported.' % other[0])
-            if not hits:
+                if missing is None:
+                    raise BagError('%s is not ROS 2 data (it is stored as %s), so it cannot be exported.' % other[0])
+            elif not hits and missing is not None:
+                missing.append(pattern)
+            elif not hits:
                 raise BagError('No topic matches "%s". The bag has:\n%s' % (pattern, '\n'.join('  ' + t.name for t in topics)))
             chosen += hits
         topics = [t for t in topics if t in chosen]
@@ -3852,7 +3948,7 @@ def select_topics(bag, include, exclude=()):
 
 def missed_topics(bag, include, exclude=()):
     """The topics that select_topics() would have chosen if they were ROS 2 data."""
-    return [t for t in bag.left_out if (not include or any(fnmatch.fnmatchcase(t[0], p) for p in include))
+    return [t for t in bag.left_out if (not include or any(matches(t[0], p) for p in include))
             and not any(fnmatch.fnmatchcase(t[0], p) for p in exclude or ())]
 
 
@@ -3939,6 +4035,10 @@ def export_once(bag, options):
     progress.close()
     options.out_dir.mkdir(parents=True, exist_ok=True)
     out = options.out_dir
+    unfinished = out / (REPORT + '.part')
+    write_whole(unfinished, json.dumps(dict(bag.origin, state='This export is not finished.'), indent=2, ensure_ascii=False) + '\n')
+    with contextlib.suppress(FileNotFoundError):  # a report means that the export is complete, so an old one must not stay while files are replaced
+        (out / REPORT).unlink()
     stems = file_stems(topics)
     rejected = Rejected(out)
     writers = []
@@ -3976,9 +4076,10 @@ def export_once(bag, options):
             path = out / 'message_definitions' / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, 'utf-8')
-    report = {
-        'tool': 'ros2bag2csv ' + __version__, 'bag': str(bag.root), 'repaired': [f.path.name for f in bag.files if f.salvaged], 'start_ns': bag.start, 'end_ns': bag.end,
-        'seconds': round(time.monotonic() - begun, 1), 'topics': []}
+    report = dict({'tool': 'ros2bag2csv ' + __version__}, **bag.origin)
+    report.update({
+        'repaired': [f.path.name for f in bag.files if f.salvaged], 'start_ns': bag.start, 'end_ns': bag.end,
+        'seconds': round(time.monotonic() - begun, 1), 'settings': options.settings, 'topics': []})
     for t in topics:
         r = resolved.get(t.key)
         rows, files = results.get(t.key, (0, 0))
@@ -3992,7 +4093,8 @@ def export_once(bag, options):
     conflicts = bag.conflicts()
     if conflicts:
         report['conflicts'] = conflicts
-    (out / 'export_report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', 'utf-8')
+    write_whole(out / REPORT, json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+    unfinished.unlink()
     return report
 
 
@@ -4033,19 +4135,28 @@ def scan_arrays(bag, topics, resolved, options):
     return longest
 
 
+def shortcomings(report):
+    """What is missing in an export, as a list of texts. Empty if it is complete."""
+    done = [t for t in report['topics'] if t['files']]
+    lost = sum(t['undecoded'] for t in done)
+    partly, raw = [[t['topic'] for t in done if t['layout_source'] == source] for source in ('partly guessed', 'raw bytes')]
+    lines = ['%s was damaged, so a repaired copy was exported.' % ', '.join(report['repaired'])] if report['repaired'] else []
+    lines += ['%s could not be decoded. The raw bytes are in undecoded_messages.csv.' % plural(lost, 'message')] if lost else []
+    lines += ['Only the first part of each message could be explained: %s' % ', '.join(partly)] if partly else []
+    lines += ['Raw bytes only, because no layout was found: %s' % ', '.join(raw)] if raw else []
+    lines += [not_ros([(t['topic'], t['encoding']) for t in report['left_out']])] if report.get('left_out') else []
+    return lines + list(report.get('conflicts', ()))
+
+
 def show_report(report, out_dir):
     """Prints the result of an export. Returns the exit code."""
     done = [t for t in report['topics'] if t['files']]
     say(paint('Exported %s from %s to %s' % (plural(sum(t['exported'] for t in done), 'message'), plural(len(done), 'topic'), out_dir), 'green'))
-    code = EXIT_OK
     lost = sum(t['undecoded'] for t in done)
     if lost:
         warn('%s could not be decoded. The raw bytes are in undecoded_messages.csv.' % plural(lost, 'message'))
-        code = EXIT_INCOMPLETE
     for line in report.get('conflicts', ()):
         warn(line)
-    if report['repaired'] or report.get('left_out') or report.get('conflicts'):
-        code = EXIT_INCOMPLETE
     guessed = [t for t in done if t['layout_source'] in ('guessed', 'partly guessed')]
     if guessed:
         warn('%s without a usable definition. The layout was guessed from the data, so check these files:' % plural(len(guessed), 'topic'))
@@ -4054,13 +4165,196 @@ def show_report(report, out_dir):
             if 'does not match' in t['note']:
                 say('      ' + t['note'])
         say('    Rename the fields in %s and export again with --msgs %s' % (Path(out_dir, 'message_definitions'), Path(out_dir, 'message_definitions')))
-        if any(t['layout_source'] == 'partly guessed' for t in guessed):
-            code = EXIT_INCOMPLETE
     raw = [t for t in done if t['layout_source'] == 'raw bytes']
     if raw:
         warn('No layout found for %s, so only raw bytes were written: %s' % (plural(len(raw), 'topic'), ', '.join(t['topic'] for t in raw)))
-        code = EXIT_INCOMPLETE
-    return code
+    return EXIT_INCOMPLETE if shortcomings(report) else EXIT_OK
+
+
+# ---------------------------------------------------------------------------------------------
+# Many bags
+# ---------------------------------------------------------------------------------------------
+
+Found = collections.namedtuple('Found', 'path title size files changed')  # title: the path below the folder that was searched
+Search = collections.namedtuple('Search', 'root bags unreadable')  # unreadable: titles of folders
+
+
+def bag_name(path):
+    """The name of a bag from its folder or its file."""
+    path = Path(path)
+    return path.name if path.is_dir() else BAG_FILE.sub('', path.name)
+
+
+def is_bag_folder(folder, names):
+    """Are these files in a folder the parts of one bag? Otherwise each of them is a bag."""
+    if (Path(folder) / 'metadata.yaml').is_file():
+        return bool(names)
+    if len(names) == 1:
+        return Path(folder).name in recording_names(names[0])
+    return one_recording(names)
+
+
+def find_bags(folder):
+    """All bags in a folder and the folders below it."""
+    root = Path(os.path.abspath(os.path.expanduser(str(folder))))
+    if not root.exists():
+        raise BagError('%s does not exist.' % root)
+    if not root.is_dir():
+        raise BagError('%s is a file, not a folder.' % root)
+    bags, unreadable = [], []
+
+    def title(path):
+        return root.name if path == root else str(path.relative_to(root))
+
+    def add(path, parts):
+        with contextlib.suppress(OSError):  # removed in the meantime
+            stats = [p.stat() for p in parts]
+            bags.append(Found(path, title(path), sum(s.st_size for s in stats), len(stats), max(s.st_mtime for s in stats)))
+    progress = Progress('Looking for bags', None, 'folders')
+    for n, (here, folders, names) in enumerate(os.walk(str(root), onerror=lambda e: unreadable.append(title(Path(e.filename))))):
+        progress.update(n)
+        here = Path(here)
+        if not os.access(str(here), os.X_OK):  # the names can be read, but not the files
+            unreadable.append(title(here))
+            folders[:] = []
+            continue
+        folders[:] = [f for f in folders if not f.startswith('.')]
+        names = [f for f in names if not f.startswith('.')]
+        files = [f for f in names if BAG_FILE.search(f) and os.path.isfile(str(here / f))]
+        files = [f for f in files if not (f.endswith(('.zstd', '.zst')) and f.rsplit('.', 1)[0] in files)]
+        if files and is_bag_folder(here, files):
+            with contextlib.suppress(BagError):  # .db3 and .mcap files, and nothing says which ones are the bag
+                parts = bag_files(here)[1]
+                add(here, parts)
+                files = [f for f in files if f not in {p.name for p in parts}]  # such as a converted copy. Nothing is left out in silence
+        for f in files:
+            add(here / f, [here / f])
+    progress.close()
+
+    def order(text):
+        return [natural_key(part) for part in Path(text).parts], text
+    return Search(root, sorted(bags, key=lambda b: order(b.title)), sorted(unreadable, key=order))
+
+
+def measured(found):
+    """The same bag with its size and time as they are now. It may have grown since the search."""
+    with contextlib.suppress(OSError, BagError):  # opening it says what is wrong
+        stats = [p.stat() for p in bag_files(found.path)[1]]
+        return found._replace(size=sum(s.st_size for s in stats), files=len(stats), changed=max(s.st_mtime for s in stats))
+    return found
+
+
+def read_report(out):
+    """(report, is it finished?) of the export in a folder. One that was stopped only says from which bag it is. (None, False) if there is no export."""
+    for name, finished in ((REPORT, True), (REPORT + '.part', False)):
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError, ValueError):
+            report = json.loads((out / name).read_text('utf-8'))
+            if isinstance(report, dict) and isinstance(report.get('bag'), str):
+                return report, finished
+    return None, False
+
+
+def is_from(report, found):
+    """Is this the report of this bag, and not of another one with the same name?"""
+    path = Path(report['bag'])
+    if path.name != found.path.name:
+        return False
+    if not path.is_absolute():  # by an older version. It also lacks the settings, so it is not taken for finished
+        return True
+    try:
+        return os.path.samefile(str(path), str(found.path))
+    except OSError:  # there is no bag any more, so this one may have been moved
+        found = measured(found)
+        return (report.get('bag_bytes'), report.get('bag_changed')) == (found.size, found.changed)
+
+
+def export_places(search, target=None):
+    """The folder for the export of each bag: next to the bag, or in the target with the same subfolders. The export of another bag is never used."""
+    def of_another(path, found):
+        with contextlib.suppress(OSError):  # not readable: the export says so
+            report = read_report(path)[0]
+            return bool(report) and not is_from(report, found)
+    places, used = [], set()
+    for found in search.bags:
+        folder = found.path.parent
+        if target:
+            folder = Path(target) if found.path == search.root else Path(target) / folder.relative_to(search.root)
+        name = path = folder / (bag_name(found.path) + '_export')
+        n = 1
+        while str(path).lower() in used or of_another(path, found):
+            n += 1
+            path = name.with_name('%s_%d' % (name.name, n))
+        used.add(str(path).lower())
+        places.append(path)
+    return places
+
+
+def choices_for(found, choices):
+    """The choices for one bag, with the names that were given to its guessed fields in the app."""
+    names = found.path.parent / (bag_name(found.path) + '_definitions')
+    choices = copy.copy(choices)
+    if str(names) not in choices.msgs and next(names.rglob('*.msg'), None):
+        choices.msgs = [str(names)] + choices.msgs
+    return choices
+
+
+def earlier_export(out, found, choices):
+    """What an earlier export left in this folder: (kind, why, report). The kind is '' (nothing), 'same', 'unfinished' or 'taken' (something else)."""
+    if not out.is_dir() or not any(out.iterdir()):
+        return '', '', None
+    report, finished = read_report(out)
+    if not report:
+        return 'taken', '%s has other files in it.' % out, None
+    if not is_from(report, found):
+        return 'taken', '%s has the export of another bag.' % out, None
+    if not finished:
+        return 'unfinished', '', None
+    settings, wanted = report.get('settings'), choices_for(found, choices).record()
+    if not isinstance(settings, dict):
+        return 'taken', '%s has an earlier export that does not say with which settings it was made.' % out, None
+    if not same_settings(settings, wanted):
+        what = 'field names or message definitions' if same_settings(settings, wanted, but=['definitions']) else 'settings'
+        return 'taken', '%s has an export with other %s.' % (out, what), None
+    found = measured(found)
+    if (report.get('bag_bytes'), report.get('bag_changed')) != (found.size, found.changed):
+        return 'taken', 'The bag has changed since it was exported to %s.' % out, None
+    return 'same', '', report
+
+
+def export_found(found, out, choices, force=False):
+    """Exports one of many bags. What goes wrong is part of the result, so that the others can go on."""
+    result = {'path': found.path, 'title': found.title, 'out': out, 'state': 'failed', 'complete': False, 'notes': [], 'messages': 0, 'report': None, 'full': False}
+    try:
+        kind, why, report = earlier_export(out, found, choices)
+        if not force and kind == 'same':
+            missing = shortcomings(report)
+            return dict(result, state='before', complete=not missing, notes=missing, messages=sum(t['exported'] for t in report['topics']), report=report)
+        if not force and kind == 'taken':
+            return dict(result, state='taken', notes=[why])
+        with Bag(found.path) as bag:
+            notes = [n for f in bag.files for n in f.notes if not f.left_out or n != not_ros(f.left_out, f.path.name)]  # the report has these topics
+            if bag.damaged:  # before the choices: a damaged file does not show all topics, times and definitions
+                repair_for_reading(bag)
+            unmatched = []
+            options = choices_for(found, choices).options(bag, out, force or kind == 'unfinished', unmatched)
+            notes += ['No topic matches %s.' % ', '.join(unmatched)] if unmatched else []
+            if bag.topics and not options.topics:
+                others = [not_ros(options.left_out)] if options.left_out else []
+                return dict(result, state='nothing', complete=not others, notes=others or ['None of the chosen topics is in this bag.'])
+            report = export(bag, options)
+            missing, messages = shortcomings(report), sum(t['exported'] for t in report['topics'])
+            guessed = [t['topic'] for t in report['topics'] if t['layout_source'] == 'guessed' and t['files']]
+            notes += missing + repair_summary(bag)
+            notes += ['The layout was worked out from the data, so check the values: %s' % ', '.join(guessed)] if guessed else []
+            notes += [] if messages else ['There are no messages in the chosen time.' if bag.count and any(t.count for t in options.topics) else 'It has no messages.']
+            return dict(result, state='incomplete' if missing else 'done', complete=not missing, notes=notes, messages=messages, report=report)
+    except Stopped:
+        raise
+    except (BagError, OSError, sqlite3.Error, MemoryError) as e:
+        return dict(result, notes=[explain(e)], full=getattr(e, 'errno', None) in (errno.ENOSPC, getattr(errno, 'EDQUOT', None)) and isinstance(e, OSError))
+    except Exception as e:  # a bug, but the other bags may be fine
+        traceback.print_exc()
+        return dict(result, notes=['Unexpected problem: %s: %s' % (type(e).__name__, e)])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -4207,6 +4501,10 @@ def command_metadata(args):
 
 
 def command_export(args):
+    if args.all:
+        return command_export_all(args)
+    if args.without:
+        raise BagError('--without needs --all.')
     with Bag(args.bag) as bag:
         out = args.output or bag.name + '_export'
         check_out_dir(Options(out, force=args.force))
@@ -4215,12 +4513,75 @@ def command_export(args):
                 warn(note)
         if bag.damaged:  # before the options: a damaged file does not show all topics, times and definitions
             repair_for_reading(bag)
-        options = Options(
-            out, select_topics(bag, args.topics, args.exclude),
-            ('csv', 'jsonl') if args.format == 'both' else (args.format,), parse_time(args.start, bag), parse_time(args.end, bag),
-            args.binary, args.array_columns, args.force, Library(args.msgs, bag.definitions()), not args.no_guess,
-            missed_topics(bag, args.topics, args.exclude))
+        options = chosen(args).options(bag, out, args.force)
         return show_report(export(bag, options), options.out_dir)
+
+
+def chosen(args):
+    """The options of the command line for an export."""
+    return Choices(('csv', 'jsonl') if args.format == 'both' else (args.format,), args.topics, args.exclude, args.start, args.end,
+                   args.binary, args.array_columns, not args.no_guess, args.msgs)
+
+
+STATES = {'done': 'done', 'incomplete': 'incomplete', 'failed': 'failed', 'before': 'done before', 'taken': 'not replaced', 'nothing': 'left out'}
+
+
+def command_export_all(args):
+    choices, target = chosen(args), Path(args.output).expanduser() if args.output else None
+    Library(choices.msgs)  # so that a wrong path is reported once, and not for every bag
+    if target and target.exists() and not target.is_dir():
+        raise BagError('%s is a file. Give a folder with -o.' % target)
+    search = find_bags(args.bag)
+    if not search.bags:
+        raise BagError(nothing_found(search))
+    plan = list(zip(search.bags, export_places(search, target)))
+    for pattern in args.without or ():
+        names = [b.title for b in search.bags]
+        hits = [pattern] if pattern in names else [t for t in names if fnmatch.fnmatchcase(t, pattern)]  # a name may contain [ or *
+        if not hits:
+            raise BagError('No bag matches "%s". There are:\n%s' % (pattern, '\n'.join('  ' + b.title for b in search.bags)))
+        plan = [(b, out) for b, out in plan if b.title not in hits]
+    if not plan:
+        raise BagError('--without leaves no bag to export.')
+    results = []
+    try:
+        for n, (found, out) in enumerate(plan, 1):
+            say(paint('[%d/%d] %s' % (n, len(plan), found.title), 'bold'))
+            result = export_found(found, out, choices, args.force)
+            results.append(result)
+            if result['state'] in ('done', 'incomplete'):
+                show_report(result['report'], out)
+            elif result['state'] == 'before':
+                say('Already exported to %s' % out)
+            else:
+                warn(result['notes'][0])
+            if result['full']:
+                break
+    except KeyboardInterrupt:
+        say('\n%d of %s are finished.%s' % (len(results), plural(len(plan), 'bag'), '' if args.force else ' The same command goes on with the rest.'))
+        raise
+    say()
+    table(['Bag', 'Result', 'Messages', 'What to know'], [
+        (r['title'], STATES[r['state']], format(r['messages'], ',') if r['report'] else '', ' '.join(r['notes'])) for r in results], right=(2,))
+    if len(results) < len(plan):
+        warn('The disk is full, so %s were not exported.' % plural(len(plan) - len(results), 'bag'))
+    for line in left_out(search):
+        warn(line)
+    if any(r['state'] == 'taken' for r in results):
+        say('To replace earlier exports add --force, or choose another folder with -o.')
+    if not any(r['state'] in ('done', 'incomplete', 'before') for r in results):
+        return EXIT_ERROR
+    return EXIT_OK if all(r['complete'] for r in results) and not left_out(search) else EXIT_INCOMPLETE
+
+
+def left_out(search):
+    """What a search could not take along, as texts."""
+    what = search.unreadable
+    return ['%s could not be read: %s' % (plural(len(what), 'folder'), ', '.join(what[:5]) + (' and %d more' % (len(what) - 5) if len(what) > 5 else ''))] if what else []
+
+
+def nothing_found(search):
+    return ' '.join(['No .db3 or .mcap bags in %s or the folders below it.' % search.root] + left_out(search))
 
 
 COMMANDS = ('info', 'export', 'recover', 'metadata')
@@ -4249,7 +4610,10 @@ def build_parser():
     p = command('metadata', command_metadata, 'Rebuild metadata.yaml from the recorded data')
     p.add_argument('-o', '--output', metavar='FILE', help='write it here instead of into the bag folder')
     p = command('export', command_export, 'Export topics to CSV or JSONL')
-    p.add_argument('-o', '--output', metavar='DIR', help='output folder (default: <bag name>_export)')
+    p.add_argument('-a', '--all', action='store_true', help='BAG is a folder: export every bag in it and in the folders below it, each to a folder of its own')
+    p.add_argument('--without', nargs='+', action='extend', metavar='BAG', help='with --all: leave these bags out; paths below the folder, patterns such as "*/test_*" work')
+    p.add_argument('-o', '--output', metavar='DIR', help='output folder (default: <bag name>_export). With --all it gets a folder for each bag, '
+                                                         'in the same subfolders (default: next to each bag)')
     p.add_argument('-t', '--topics', nargs='+', metavar='TOPIC', help='only these topics; patterns such as "/camera/*" work')
     p.add_argument('-x', '--exclude', nargs='+', metavar='TOPIC', help='leave these topics out')
     p.add_argument('-f', '--format', choices=('csv', 'jsonl', 'both'), default='csv', help='default: csv')
@@ -4554,11 +4918,15 @@ def choose_bag():
 
 def fresh_folder(name, bases=(Path('.'),)):
     """A folder that does not exist yet, in the first of the bases that is not read-only or else in the home folder."""
-    base = next((b for b in bases if os.access(str(b), os.W_OK)), Path.home())
-    n, path = 1, base / name
+    return unused(next((b for b in bases if os.access(str(b), os.W_OK)), Path.home()) / name)
+
+
+def unused(folder):
+    """This folder if it is empty or does not exist, else the same with _2, _3 ..."""
+    n, path = 1, folder
     while path.exists() and not (path.is_dir() and not any(path.iterdir())):
         n += 1
-        path = base / ('%s_%d' % (name, n))
+        path = folder.with_name('%s_%d' % (folder.name, n))
     return path
 
 

@@ -273,6 +273,180 @@ def test_an_export_from_the_window(app, tmp_path):
     assert (tmp_path / 'run_export' / 'chatter.csv').exists()
 
 
+# A folder for all exports
+
+def press(app, script):
+    app.see('!!' + script)
+    app.js(script + '.click()')
+
+
+def test_the_folder_for_exports_is_remembered(app, screen, tmp_path, monkeypatch):
+    first, second = bag(tmp_path, 'first'), bag(tmp_path, 'second')
+    window = app.start(first)
+    assert app.see("document.getElementById('out')?.value") == str(tmp_path / 'first_export')  # the default: next to the bag
+    monkeypatch.setattr(type(window), 'choose', lambda self, action, title, folder, done: done(str(tmp_path / 'all')))
+    press(app, "document.querySelector('#out').parentNode.querySelector('button')")
+    app.see("document.getElementById('out').value === '%s'" % (tmp_path / 'all' / 'first_export'))
+    assert app.js("document.querySelector('[name=place]:checked').value") == 'folder'
+    app.until(lambda: screen.load_state()['target'] == {'on': True, 'folder': str(tmp_path / 'all')})
+    window.open(str(second))  # the next bag in the same window
+    app.see("document.getElementById('out')?.value === '%s'" % (tmp_path / 'all' / 'second_export'))
+    window.close()
+    app.until(lambda: not app.app.get_windows())
+    app.start(first)  # after a new start
+    app.see("document.getElementById('out')?.value === '%s'" % (tmp_path / 'all' / 'first_export'))
+    app.see("!document.getElementById('go').disabled")
+    press(app, "document.getElementById('go')")
+    assert 'Exported 40 messages' in app.see("document.querySelector('.result')?.innerText")
+    assert (tmp_path / 'all' / 'first_export' / 'chatter.csv').exists()
+    press(app, "document.querySelector('[name=place][value=bag]')")
+    app.see("document.getElementById('out').value === '%s'" % (tmp_path / 'first_export'))
+    app.until(lambda: screen.load_state()['target']['on'] is False)
+
+
+def test_a_typed_folder_is_for_one_export_only(app, screen, tmp_path):
+    app.start(bag(tmp_path))
+    app.see("!!document.getElementById('out')")
+    app.js("(() => { const i = document.getElementById('out'); i.value = '%s'; i.dispatchEvent(new Event('input')); })()" % (tmp_path / 'once'))
+    app.see("!document.getElementById('go').disabled")
+    press(app, "document.getElementById('go')")
+    assert str(tmp_path / 'once') in app.see("document.querySelector('.result')?.innerText")
+    app.see("document.getElementById('out').value === '%s'" % (tmp_path / 'run_export'))
+    assert screen.load_state()['target']['on'] is False and not (tmp_path / 'run_export').exists()
+
+
+# Many bags
+
+def field(tmp_path):
+    for day in ('monday', 'tuesday'):
+        bag(tmp_path / 'field' / day, 'run_1')
+    (tmp_path / 'field' / 'broken.db3').write_text('nothing useful')
+    return tmp_path / 'field'
+
+
+ROWS = "[...document.querySelectorAll('#bags .bagrow')].map(r => [r.querySelector('.open').textContent, r.querySelector('.state').textContent, r.querySelector('.why').textContent])"
+
+
+def test_all_bags_below_a_folder_are_exported_from_the_start_page(app, tmp_path, monkeypatch):
+    root = field(tmp_path)
+    monkeypatch.chdir(root)
+    window = app.start()
+    app.see("[...document.querySelectorAll('.entry')].some(e => e.textContent.includes('monday'))")
+    press(app, "document.getElementById('find')")
+    assert [r[0] for r in app.see("document.querySelectorAll('#bags .bagrow').length === 3 && " + ROWS)] == ['broken.db3', 'monday/run_1', 'tuesday/run_1']
+    app.until(lambda: window.header.get_title() == 'field' and window.home.get_visible())
+    app.see("document.getElementById('go').textContent === 'Export 3 bags' && !document.getElementById('go').disabled")
+    press(app, "document.getElementById('go')")
+    assert 'Exported 2 of 3 bags' in app.see("document.querySelector('.result')?.innerText")
+    rows = app.js(ROWS)
+    assert [r[1][1:] for r in rows] == ['failed', 'done', 'done'] and 'nothing left to recover' in rows[0][2]
+    assert (root / 'monday' / 'run_1_export' / 'chatter.csv').exists()
+    window.home.clicked()
+    app.see("document.querySelector('.start h1')?.textContent")
+    app.until(lambda: window.header.get_title() == 'ros2bag2csv')
+
+
+def test_mcap_bags_are_exported_from_the_list(app, tmp_path):
+    pose_mcap(tmp_path / 'field' / 'monday' / 'run_1' / '0_run_1_2026_12_24-15_10_58.mcap', 20)
+    bag(tmp_path / 'field' / 'tuesday', 'run_2')
+    app.start(tmp_path / 'field')
+    app.see("document.getElementById('go')?.textContent === 'Export 2 bags' && !document.getElementById('go').disabled")
+    press(app, "document.getElementById('go')")
+    assert 'Exported 2 of 2 bags' in app.see("document.querySelector('.result')?.innerText")
+    days = [tmp_path / 'field' / name / 'chatter.csv' for name in ('monday/run_1_export', 'tuesday/run_2_export')]
+    assert days[0].read_bytes() == days[1].read_bytes()
+    press(app, "document.querySelector('#bags .open')")
+    app.until(lambda: {w.header.get_title() for w in app.app.get_windows()} == {'field', 'run_1'})
+
+
+def test_a_dropped_folder_with_bags_shows_the_list(app, tmp_path):
+    root = field(tmp_path)
+    (root / 'broken.db3').unlink()
+    window = app.start()
+    window.dropped([root.as_uri()])
+    app.until(lambda: window.header.get_title() == 'field')
+    app.see("document.querySelectorAll('#bags .bagrow').length === 2")
+    app.app.open_paths([str(tmp_path / 'field' / 'monday' / 'run_1')])  # the list stays, the bag gets a window of its own
+    app.until(lambda: {w.header.get_title() for w in app.app.get_windows()} == {'field', 'run_1'})
+
+
+def test_a_bag_of_the_list_opens_in_a_window_of_its_own(app, tmp_path):
+    window = app.start(field(tmp_path) / 'monday')
+    press(app, "document.querySelector('#bags .open')")
+    app.until(lambda: {w.header.get_title() for w in app.app.get_windows()} == {'monday', 'run_1'})
+    assert window.header.get_title() == 'monday'
+
+
+def test_a_bag_opens_from_a_list_that_was_made_from_its_own_folder(app, tmp_path):
+    path = bag(tmp_path / 'field', 'run_1')
+    folder = path if path.is_dir() else path.parent
+    window = app.start()
+    app.see("!!document.getElementById('find')")
+    window.server.session.start('find', window.server.session.find, str(folder))
+    app.until(lambda: window.server.session.job.state == 'done')
+    window.path = str(folder)
+    app.app.open_paths([str(window.server.session.found.bags[0].path)])
+    app.until(lambda: len(app.app.get_windows()) == 2)
+
+
+def test_the_lines_belong_to_the_settings_of_the_export(app, tmp_path):
+    root = field(tmp_path)
+    (root / 'broken.db3').unlink()
+    app.start(root)
+    app.see("document.querySelectorAll('#bags .bagrow').length === 2 && !document.getElementById('go').disabled")
+    press(app, "document.getElementById('go')")
+    app.see("document.querySelector('.result')?.innerText.includes('Exported 2 of 2 bags')")
+    both = ROWS + ".every(r => r[1].endsWith('%s'))"
+    assert app.js(both % 'done')
+    press(app, "document.querySelector('[name=format][value=jsonl]')")
+    app.see(both % 'not replaced')
+    press(app, "document.querySelector('[name=format][value=csv]')")
+    app.see(both % 'done')
+    app.see("!document.getElementById('f-force').hidden")
+    press(app, "document.getElementById('force')")
+    app.see(both % 'will be replaced')
+    press(app, "document.getElementById('force')")
+    press(app, "document.querySelector('[name=place][value=folder]')")
+    app.js("(() => { const i = document.getElementById('target'); i.value = '%s'; i.dispatchEvent(new Event('input')); })()" % (tmp_path / 'elsewhere'))
+    app.see(ROWS + ".every(r => r[1] === '')")
+
+
+def test_the_filter_limits_what_the_box_for_all_changes(app, tmp_path):
+    app.start(field(tmp_path))
+    app.see("document.querySelectorAll('#bags .bagrow').length === 3")
+    typed = "(() => { const i = document.querySelector('.tools input'); i.value = '%s'; i.dispatchEvent(new Event('input')); const a = document.getElementById('all'); return [a.checked, a.indeterminate]; })()"
+    assert app.js(typed % 'day') == [True, False]
+    app.js("document.getElementById('all').click()")
+    assert app.js(typed % '') == [False, True] and app.js("document.getElementById('chosen').textContent") == '1 of 3 bags chosen'
+    assert app.js(typed % 'broken') == [True, False]
+
+
+def test_chosen_bags_go_to_one_folder_and_are_skipped_the_next_time(app, tmp_path, screen):
+    root = field(tmp_path)
+    (root / 'broken.db3').unlink()
+    screen.save_state(target={'on': True, 'folder': str(tmp_path / 'all')})
+    app.start(root)
+    press(app, "document.querySelector('#bags .bagrow input')")
+    app.see("document.getElementById('go').textContent === 'Export 1 bag' && !document.getElementById('go').disabled")
+    press(app, "document.getElementById('go')")
+    assert 'Exported 1 of 1 bag' in app.see("document.querySelector('.result')?.innerText")
+    assert (tmp_path / 'all' / 'tuesday' / 'run_1_export' / 'chatter.csv').exists() and not (tmp_path / 'all' / 'monday').exists()
+    press(app, "document.getElementById('all')")
+    app.see("document.getElementById('amount').textContent.includes('1 of them has an export already')")
+    assert app.js("document.getElementById('f-force').hidden") is False
+    press(app, "document.getElementById('go')")
+    app.see("document.querySelector('.result')?.innerText.includes('Exported 2 of 2 bags')")
+    assert [r[1][1:] for r in app.js(ROWS)] == ['done', 'already exported']
+    app.js("window.before = true")
+    app.window.view.reload()
+    app.see("!window.before && document.querySelector('.result')?.innerText.includes('Exported 2 of 2 bags')")  # nothing is lost with the page
+    app.see("!document.getElementById('f-force').hidden && !document.getElementById('go').disabled")
+    press(app, "document.getElementById('force')")
+    press(app, "document.getElementById('go')")
+    app.see(ROWS + ".every(r => r[1].endsWith('done'))")
+    app.see("!document.getElementById('force').checked")
+
+
 def test_closing_while_an_export_runs_asks_first(app, tmp_path, monkeypatch, ros2bag2csv):
     monkeypatch.setattr(ros2bag2csv.Progress, 'pause', 0)
     window = app.start(bag(tmp_path, count=60000))
@@ -301,7 +475,8 @@ def test_the_size_of_the_window_is_remembered(app, screen):
     assert tuple(app.start().get_default_size()) == (1010, 705)
 
 
-@pytest.mark.parametrize('text', ['', '[]', '{"recent": 3, "size": ["a", null]}', '{"recent": [1, "/x"], "size": [-5, 99999999]}'])
+@pytest.mark.parametrize('text', ['', '[]', '{"recent": 3, "size": ["a", null]}', '{"recent": [1, "/x"], "size": [-5, 99999999]}',
+                                  '{"target": 3}', '{"target": {"on": true, "folder": 7}}', '{"target": {"on": true}}'])
 def test_a_broken_state_file_does_no_harm(app, screen, text):
     screen.state_file().parent.mkdir(parents=True, exist_ok=True)
     screen.state_file().write_text(text)

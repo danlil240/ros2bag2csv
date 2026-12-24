@@ -551,3 +551,196 @@ def test_a_missing_file_is_named(tmp_path, missing):
     p = subprocess.run([sys.executable, str(tmp_path / 'ros2bag2csv_ui.py'), '--no-browser', '--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        universal_newlines=True, timeout=5)
     assert p.returncode == 1 and missing in p.stdout and str(tmp_path) in p.stdout and 'Traceback' not in p.stdout
+
+
+# A folder for all exports
+
+def test_exports_can_go_to_a_folder_of_their_own(page, tmp_path):
+    page.open(pose_bag(tmp_path / 'run.db3'))
+    target = tmp_path / 'all exports' / 'csv'
+    assert page.get('bag', target=str(target))['out'] == str(target / 'run_export')
+    page.export([POSE, CHAT], target / 'run_export')
+    assert page.get('bag', target=str(target))['out'] == str(target / 'run_export_2')
+    assert page.get('bag')['out'] == str(tmp_path / 'run_export')  # nothing is kept on this side
+    assert page.get('bag', target='')['out'] == str(tmp_path / 'run_export')
+
+
+# Many bags
+
+def field(tmp_path, count=5):
+    for name in ('monday/run_1/run_1_0.db3', 'monday/run_1/run_1_1.db3', 'tuesday/run_1/run_1_0.db3', 'loose.db3'):
+        pose_bag(tmp_path / 'field' / name, count)
+    return tmp_path / 'field'
+
+
+def batch(page, root, bags=None, **options):
+    page.post('find', path=str(root))
+    found = page.wait()['result']['found']
+    paths = [b['path'] for b in found['bags'] if bags is None or b['title'] in bags]
+    return dict({'bags': paths, 'target': None, 'formats': ['csv']}, **options)
+
+
+def states(job):
+    return {r['title']: r['state'] for r in job['result']['bags']}
+
+
+@pytest.mark.parametrize('what', ['find', 'open'])
+def test_a_folder_with_bags_below_it_gives_a_list(page, tmp_path, what):
+    root = field(tmp_path)
+    if what == 'open':
+        (root / 'loose.db3').unlink()
+    page.post(what, path=str(root))
+    found = page.wait()['result']['found']
+    assert found['root'] == str(root) and not found['left_out']
+    assert [b['title'] for b in found['bags']] == ['loose.db3', 'monday/run_1', 'tuesday/run_1'][what == 'open':]
+    assert found['bags'][-2]['files'] == 2 and found['bags'][-1]['size'] == (root / 'tuesday' / 'run_1' / 'run_1_0.db3').stat().st_size
+    assert page.get('state')['found'] == found and page.get('state')['bag'] is None
+    page.open(root / 'monday' / 'run_1')
+    assert page.get('state')['found'] is None
+
+
+def test_a_folder_without_bags(page, tmp_path):
+    (tmp_path / 'x' / 'new').mkdir(parents=True)
+    page.post('find', path=str(tmp_path / 'x'))
+    assert 'No .db3 bags' in page.wait('failed')['error']
+    (tmp_path / 'x' / 'new' / 'new_0.mcap').write_bytes(b'\x89MCAP')
+    for what in ('find', 'open'):
+        page.post(what, path=str(tmp_path / 'x'))
+        assert '.mcap' in page.wait('failed')['error']
+    page.post('batch', expect=400, bags=['/x'], target=None, formats=['csv'])
+
+
+def test_many_bags_are_exported_with_a_line_for_each(page, tmp_path):
+    root = field(tmp_path)
+    (root / 'broken.db3').write_text('nothing useful')
+    page.post('batch', **batch(page, root, target=str(tmp_path / 'out')))
+    job = page.wait()
+    assert states(job) == {'broken.db3': 'failed', 'loose.db3': 'done', 'monday/run_1': 'done', 'tuesday/run_1': 'done'}
+    line = job['result']['bags'][2]
+    assert line['out'] == str(tmp_path / 'out' / 'monday' / 'run_1_export') and line['messages'] == 20 and line['complete'] and Path(line['out'], 'chatter.csv').exists()
+    assert job['result']['bags'][0]['notes'] and job['result']['folder'] == str(tmp_path / 'out') and job['result']['count'] == 4
+
+
+def test_only_chosen_bags_are_exported_next_to_themselves(page, tmp_path):
+    root = field(tmp_path)
+    page.post('batch', **batch(page, root, ['loose.db3', 'monday/run_1']))
+    assert states(page.wait()) == {'loose.db3': 'done', 'monday/run_1': 'done'}
+    assert (root / 'loose_export').is_dir() and (root / 'monday' / 'run_1_export').is_dir() and not (root / 'tuesday' / 'run_1_export').exists()
+
+
+def test_earlier_exports_are_known_before_the_start(page, tmp_path):
+    root = field(tmp_path)
+    page.post('batch', **batch(page, root, ['loose.db3']))
+    page.wait()
+    (root / 'monday' / 'run_1_export').mkdir()
+    (root / 'monday' / 'run_1_export' / 'mine.txt').write_text('x')
+    body = batch(page, root)
+    earlier = page.post('batch-command', **body)['earlier']
+    assert {Path(p).name: e[0] for p, e in earlier.items()} == {'loose.db3': 'same', 'run_1': 'taken'}
+    assert {e[0] for e in page.post('batch-command', **dict(body, formats=['jsonl']))['earlier'].values()} == {'taken'}
+    assert not page.post('batch-command', **dict(body, target=str(tmp_path / 'elsewhere')))['earlier']
+    page.post('batch', **body)
+    assert states(page.wait()) == {'loose.db3': 'before', 'monday/run_1': 'taken', 'tuesday/run_1': 'done'}
+    page.post('batch', **dict(body, force=True))
+    assert set(states(page.wait()).values()) == {'done'}
+
+
+def test_an_export_of_all_topics_in_the_window_counts_as_done(page, tmp_path):
+    root = field(tmp_path)
+    page.open(root / 'loose.db3')
+    page.export([POSE, CHAT], root / 'loose_export')
+    page.open(root / 'tuesday' / 'run_1')
+    page.export([CHAT], root / 'tuesday' / 'run_1_export')
+    earlier = page.post('batch-command', **batch(page, root))['earlier']
+    assert {Path(p).name: e[0] for p, e in earlier.items()} == {'loose.db3': 'same', 'run_1': 'taken'}
+
+
+@pytest.mark.parametrize('options', [{}, {'formats': ['csv', 'jsonl']}, {'binary': 'skip', 'array_columns': 3, 'guess': False}, {'bags': ['tuesday/run_1']}])
+def test_the_shown_command_exports_the_same_bags(page, tmp_path, run, options):
+    root = field(tmp_path)
+    body = batch(page, root, options.pop('bags', None), target=str(tmp_path / 'from page'), **options)
+    command = page.post('batch-command', **body)['command']
+    page.post('batch', **body)
+    assert page.wait()['result']['command'] == command
+    words = shlex.split(command)[2:]
+    words[words.index('-o') + 1] = str(tmp_path / 'from command')
+    assert run(*words)[0] == 0
+    assert tables(tmp_path / 'from page') == tables(tmp_path / 'from command') != {}
+
+
+@pytest.mark.parametrize('options, reason', [({'bags': []}, 'at least one bag'), ({'formats': []}, 'format'), ({'target': ' '}, 'folder'), ({'binary': 'x'}, 'binary'),
+                                             ({'array_columns': 'x'}, 'number'), ({'bags': ['/etc']}, 'at least one bag')])
+def test_impossible_batches_are_explained(page, tmp_path, options, reason):
+    body = dict(batch(page, field(tmp_path)), **options)
+    for what in ('batch-command', 'batch'):
+        assert reason in page.post(what, expect=400, **body)['error']
+
+
+def test_definitions_for_all_bags(page, tmp_path):
+    make_db(tmp_path / 'x' / 'w.db3', [tuple(WHEEL)], [(0, T0 + i * 10**7, imu_like(i)) for i in range(60)])
+    (tmp_path / 'x' / 'v').mkdir()
+    body = batch(page, tmp_path / 'x', msgs=[str(tmp_path / 'x' / 'v')])
+    page.post('batch', **body)
+    assert 'No .msg' in page.wait('failed')['error']
+    (tmp_path / 'x' / 'v' / 'WheelState.msg').write_text(
+        'std_msgs/Header header\nfloat64 angle\nfloat64 weight\nuint8 mode\nfloat32 volts\nint32 ticks\nstring drive_state\n')
+    page.post('batch', **body)
+    page.wait()
+    assert read_csv(tmp_path / 'x' / 'w_export' / 'wheel.csv')[0]['drive_state'] == 'IDLE'
+
+
+def test_a_batch_can_be_stopped_and_continued(page, tmp_path, ros2bag2csv, monkeypatch):
+    monkeypatch.setattr(ros2bag2csv.Progress, 'pause', 0)
+    root = field(tmp_path)
+    pose_bag(root / 'monday' / 'run_9' / 'run_9_0.db3', 60000)
+    body = batch(page, root)
+    page.post('batch', **body)
+    end = time.time() + 20
+    while not (page.get('job')['step'] or {}).get('title') == 'monday/run_9':
+        assert time.time() < end
+    job = page.get('job')
+    assert job['step']['number'] == 3 and job['step']['count'] == 4 and 0 < job['step']['before'] < job['step']['all']
+    assert states(job) == {'loose.db3': 'done', 'monday/run_1': 'done'}  # known while it runs
+    page.post('stop')
+    assert states(page.wait('stopped')) == {'loose.db3': 'done', 'monday/run_1': 'done'}
+    page.post('batch', **body)
+    assert states(page.wait()) == {'loose.db3': 'before', 'monday/run_1': 'before', 'monday/run_9': 'done', 'tuesday/run_1': 'done'}
+
+
+def test_a_full_disk_ends_the_batch(page, tmp_path, ros2bag2csv, monkeypatch):
+    def full(*_):
+        raise OSError(28, 'No space left on device')
+    body = batch(page, field(tmp_path))
+    monkeypatch.setattr(ros2bag2csv, 'export', full)
+    page.post('batch', **body)
+    job = page.wait()
+    assert states(job) == {'loose.db3': 'failed'} and job['result']['full'] and job['result']['count'] == 3
+
+
+def test_exported_folders_of_a_batch_can_be_shown(page, tmp_path, monkeypatch):
+    import ros2bag2csv_ui
+    shown = []
+    monkeypatch.setattr(ros2bag2csv_ui, 'show_folder', shown.append)
+    root = field(tmp_path)
+    page.post('batch', **batch(page, root))
+    page.wait()
+    for path in (root / 'loose_export', root):
+        page.post('show', path=str(path))
+    page.post('show', expect=400, path=str(root / 'monday'))
+    assert shown == [str(root / 'loose_export'), str(root)]
+
+
+def test_two_windows_do_not_take_each_others_progress(page, tmp_path, ros2bag2csv, monkeypatch):
+    import ros2bag2csv_ui
+    monkeypatch.setattr(ros2bag2csv.Progress, 'pause', 0)
+    page.open(pose_bag(tmp_path / 'long.db3', 60000))
+    second = ros2bag2csv_ui.make_server(0)  # the app has a server for each window
+    try:
+        page.post('export', topics=[POSE, CHAT], formats=['csv'], out=str(tmp_path / 'out'))
+        end = time.time() + 20
+        while not page.get('job')['done']:
+            assert page.get('job')['state'] == 'running' and time.time() < end
+        page.post('stop')
+        page.wait('stopped')
+    finally:
+        second.server_close()

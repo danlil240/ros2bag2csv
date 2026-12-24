@@ -46,11 +46,7 @@ MAX_ENTRIES = 1000   # shown in one folder
 FORMATS = {'csv': 'csv', 'jsonl': 'jsonl'}
 FIELD_NAME = re.compile(r'(?!.*__)(?!.*_$)[a-z][a-z0-9_]*$')
 DRAFT_FIELD = re.compile(r'^([\w/]+(?:\[\d*\])?)\s+(\w+)\s*(?:# (.*))?$')
-BagError = core.BagError
-
-
-class Stopped(Exception):
-    """The user pressed Stop."""
+BagError, Stopped, explain = core.BagError, core.Stopped, core.explain
 
 
 class Taken(BagError):
@@ -59,17 +55,6 @@ class Taken(BagError):
 
 class Busy(Exception):
     """Something else is still running."""
-
-
-def explain(error):
-    """An error as a sentence for the page."""
-    if isinstance(error, OSError) and error.strerror:
-        return '%s%s.' % (error.strerror, ': %s' % error.filename if error.filename else '')
-    if isinstance(error, sqlite3.Error):
-        return 'The bag could not be read (SQLite says "%s").' % error
-    if isinstance(error, MemoryError):
-        return 'There is not enough memory for this.'
-    return str(error) or type(error).__name__
 
 
 # ---------------------------------------------------------------------------------------------
@@ -109,7 +94,7 @@ def list_folder(text):
         elif is_folder:
             entries.append({'name': path.name, 'path': str(path), 'kind': 'folder', 'folder': True})
     files = [e['name'] for e in entries if not e['folder']]
-    is_bag = bool(files) and ((folder / 'metadata.yaml').is_file() or len(files) > 1 and len({re.sub(r'_\d+\.db3.*$', '', n) for n in files}) == 1)
+    is_bag = bool(files) and core.is_bag_folder(folder, files)
     entries.sort(key=lambda e: core.natural_key(Path(e['name'])))
     if not is_bag:
         entries.sort(key=lambda e: -e.get('changed', 0))  # bags first, the newest on top
@@ -242,12 +227,20 @@ class Job:
         self.id, self.kind, self.state = Job.count, kind, 'running'
         self.label, self.done, self.total, self.unit = '', 0, 0, ''
         self.result = self.error = self.thread = None
+        self.step = None  # the bag that is exported now, if there are many
         self.stop = self.taken = False
         self.begin, self.end = time.monotonic(), None
 
     def as_dict(self):
-        return dict({k: getattr(self, k) for k in ('id', 'kind', 'state', 'label', 'done', 'total', 'unit', 'result', 'error', 'taken')},
+        return dict({k: getattr(self, k) for k in ('id', 'kind', 'state', 'label', 'done', 'total', 'unit', 'result', 'error', 'taken', 'step')},
                     seconds=round((self.end or time.monotonic()) - self.begin, 1))
+
+
+def watch(*progress):
+    """Progress goes to the session whose job it is. The app has a session for each window."""
+    session = getattr(threading.current_thread(), 'session', None)
+    if session:
+        session.watch(*progress)
 
 
 class Session:
@@ -261,16 +254,16 @@ class Session:
         self.msgs, self.known, self.views, self.guesses = [], {}, {}, {}
         self.checked = False
         self.written = set()               # folders this program wrote
-        core.Progress.watch = self._watch
+        self.found = None                  # the bags below a folder, if the page shows them
+        core.Progress.watch = watch
 
     # Jobs
 
-    def _watch(self, label, done, total, unit):
+    def watch(self, label, done, total, unit):
         job = self.job
-        if job and job.thread is threading.current_thread():
-            if job.stop:
-                raise Stopped
-            job.label, job.done, job.total, job.unit = label, min(done, total), total, unit
+        if job.stop:
+            raise Stopped
+        job.label, job.done, job.total, job.unit = label, min(done, total) if total else done, total, unit
 
     def start(self, kind, work, *args):
         with self.starting:
@@ -278,6 +271,7 @@ class Session:
                 raise Busy
             self.job = job = Job(kind)
             job.thread = threading.Thread(target=self._run, args=(job, work, args), daemon=True)
+            job.thread.session = self
             job.thread.start()
         return job.as_dict()
 
@@ -320,7 +314,14 @@ class Session:
     # Opening and repairing
 
     def open(self, text):
+        """Opens a bag. A folder that only has bags in its subfolders gives a list of them, as find() does."""
         path = Path(os.path.abspath(str(core.typed_path(text))))
+        if path.is_dir() and not databases(path):
+            found = core.find_bags(path)
+            if found.bags:
+                return self._list(found)
+            if (found.unsupported or found.unreadable) and not list(path.glob('*.mcap')):
+                raise BagError(core.nothing_found(found))
         bag = core.Bag(path)
         old = self.__dict__.copy()
         try:
@@ -337,6 +338,7 @@ class Session:
             for name in ('bag', 'path', 'checked', 'msgs', 'known', 'views', 'guesses', 'library'):
                 setattr(self, name, old[name])
             raise
+        self.found = None
         if old['bag']:
             old['bag'].close()
 
@@ -632,17 +634,40 @@ class Session:
 
     # Exporting
 
-    def plan_export(self, bag, topics=(), formats=(), out='', start='', end='', binary='files', array_columns=32, guess=True, force=False):
-        """Checks the settings of the page. Returns (options, the same as words for the command line)."""
-        topics = [self._topic(tuple(t)) for t in topics]
-        if not topics:
-            raise BagError('Choose at least one topic.')
+    def overview_for(self, target):
+        """The overview, with an export folder inside the target if there is one."""
+        if not target or not self.overview:
+            return self.overview
+        out = Path(os.path.abspath(str(core.typed_path(target)))) / (self.overview['name'] + '_export')
+        with contextlib.suppress(OSError):  # the export will say what is wrong with this place
+            out = core.unused(out)
+        return dict(self.overview, out=str(out))
+
+    @staticmethod
+    def _check(formats, binary, array_columns):
         if not formats or not set(formats) <= set(FORMATS):
             raise BagError('Choose a format: CSV or JSON Lines.')
         if binary not in ('files', 'skip', 'hex'):
             raise BagError('Choose what to do with binary data.')
         if not isinstance(array_columns, int) or not 0 <= array_columns <= core.MAX_EXPANDED:
             raise BagError('The longest array with columns of its own must be a number from 0 to %d.' % core.MAX_EXPANDED)
+
+    @staticmethod
+    def _words(formats, binary, array_columns, msgs, guess, force):
+        """The options that are the same for one bag and for many, for the command line."""
+        words = ['-f', 'both' if len(set(formats)) == 2 else 'jsonl'] if set(formats) != {'csv'} else []
+        words += ['--binary', binary] if binary != 'files' else []
+        words += ['--array-columns', str(array_columns)] if array_columns != 32 else []
+        for path in msgs:
+            words += ['--msgs', path]
+        return words + ([] if guess else ['--no-guess']) + (['--force'] if force else [])
+
+    def plan_export(self, bag, topics=(), formats=(), out='', start='', end='', binary='files', array_columns=32, guess=True, force=False):
+        """Checks the settings of the page. Returns (options, the same as words for the command line)."""
+        topics = [self._topic(tuple(t)) for t in topics]
+        if not topics:
+            raise BagError('Choose at least one topic.')
+        self._check(formats, binary, array_columns)
         if not str(out).strip():
             raise BagError('Choose a folder for the export.')
         start, end = str(start or '').strip(), str(end or '').strip()
@@ -652,25 +677,21 @@ class Session:
         out = os.path.abspath(str(core.typed_path(out)))
         words = ['python3', str(Path(core.__file__).resolve()), 'export', str(self.path), '-o', out]
         chosen, others = {t.name for t in topics}, [t.name for t in bag.topics.values() if t.count and t not in topics]
+        choices = core.Choices(formats, None, None, start or None, end or None, binary, array_columns, bool(guess), self.msgs)
         if others and len(others) < len(topics) and not chosen & set(others):
+            choices.exclude = others
             words += ['-x'] + others
             topics = [t for t in bag.topics.values() if t.name not in others]  # with the empty ones, for the report
         elif others:
-            words += ['-t'] + [t.name for t in topics]
+            choices.topics = [t.name for t in topics]
+            words += ['-t'] + choices.topics
         else:
             topics = list(bag.topics.values())
-        if set(formats) != {'csv'}:
-            words += ['-f', 'both' if len(set(formats)) == 2 else 'jsonl']
         words += ['--start', start] if start else []
         words += ['--end', end] if end else []
-        words += ['--binary', binary] if binary != 'files' else []
-        words += ['--array-columns', str(array_columns)] if array_columns != 32 else []
-        for path in self.msgs:
-            words += ['--msgs', path]
-        words += [] if guess else ['--no-guess']
-        words += ['--force'] if force else []
+        words += self._words(formats, binary, array_columns, self.msgs, guess, force)
         options = core.Options(out, topics, tuple(f for f in FORMATS if f in formats), first, last, binary, array_columns, bool(force),
-                               self.library, bool(guess))
+                               self.library, bool(guess), choices.record())
         return options, core.shell_command(words[1:])
 
     def export(self, options, command):
@@ -685,6 +706,71 @@ class Session:
             'undecoded': sum(t['undecoded'] for t in done), 'repaired': report['repaired'],
             **{name: [t['topic'] for t in done if t['layout_source'] == source] for name, source in (
                 ('guessed', 'guessed'), ('partly', 'partly guessed'), ('raw', 'raw bytes'))}}
+
+    # Many bags
+
+    def find(self, text):
+        found = core.find_bags(core.typed_path(text))
+        if not found.bags:
+            raise BagError(core.nothing_found(found))
+        return self._list(found)
+
+    def _list(self, found):
+        self.found = found
+        return {'found': self.list_found()}
+
+    def list_found(self):
+        return self.found and {'root': str(self.found.root), 'left_out': core.left_out(self.found), 'bags': [
+            dict(b._asdict(), path=str(b.path)) for b in self.found.bags]}
+
+    def plan_batch(self, bags=(), target=None, formats=(), binary='files', array_columns=32, guess=True, msgs=(), force=False):
+        """Checks the settings of the page. Returns ([(bag, folder for its export)], choices, force, target, the same as a command)."""
+        found, bags = self.found, set(bags)
+        plan = [(b, out) for b, out in zip(found.bags, core.export_places(found)) if str(b.path) in bags] if found else []
+        if not plan:
+            raise BagError('Choose at least one bag.')
+        self._check(formats, binary, array_columns)
+        words = ['export', '--all', str(found.root)]
+        if target is not None:
+            if not target.strip():
+                raise BagError('Choose a folder for the exports.')
+            target = os.path.abspath(str(core.typed_path(target)))
+            if os.path.isfile(target):
+                raise BagError('%s is a file, not a folder.' % target)
+            plan = [(b, out) for b, out in zip(found.bags, core.export_places(found, target)) if str(b.path) in bags]
+            words += ['-o', target]
+        others = [b.title for b in found.bags if str(b.path) not in bags]
+        words += ['--without'] + others if others else []
+        choices = core.Choices(formats, None, None, None, None, binary, array_columns, bool(guess), msgs)
+        words += self._words(formats, binary, array_columns, choices.msgs, guess, force)
+        return plan, choices, bool(force), target or str(found.root), core.shell_command([str(Path(core.__file__).resolve())] + words)
+
+    @staticmethod
+    def earlier(plan, choices, *_):
+        """What is in the folders for the exports already: {path of the bag: (kind, why)}"""
+        seen = {str(b.path): core.earlier_export(out, b, choices)[:2] for b, out in plan}
+        return {path: e for path, e in seen.items() if e[0]}
+
+    def export_batch(self, plan, choices, force, folder, command):
+        """Exports many bags. The result grows while this runs, so that it is there after Stop too."""
+        job, lines, before = self.job, [], 0
+        core.Library(choices.msgs)  # so that a wrong path is reported once, and not for every bag
+        self.written.add(folder)
+        full, everything = False, sum(b.size for b, _ in plan)
+        for number, (found, out) in enumerate(plan, 1):
+            if job.stop:
+                raise Stopped
+            job.label, job.done, job.total = '', 0, 0
+            job.step = {'number': number, 'count': len(plan), 'title': found.title, 'path': str(found.path), 'size': found.size, 'before': before, 'all': everything}
+            r = core.export_found(found, out, choices, force)
+            before, full = before + found.size, r['full']
+            if r['report']:
+                self.written.add(str(out))
+            lines = lines + [{k: str(r[k]) if k in ('path', 'out') else r[k] for k in ('path', 'title', 'out', 'state', 'complete', 'notes', 'messages')}]
+            job.result = {'bags': lines, 'count': len(plan), 'folder': folder, 'command': command, 'full': full}
+            if full:
+                break
+        return job.result
 
     def show(self, path):
         if path not in self.written:
@@ -712,7 +798,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def answer(self, work):
         length = self.headers.get('Content-Length', '0')
-        body = self.rfile.read(min(int(length), 10 ** 6)) if length.isdigit() else b''
+        body = self.rfile.read(min(int(length), 10 ** 7)) if length.isdigit() else b''
         host = re.sub(r':\d+$', '', self.headers.get('Host', ''))
         address = urlsplit(self.path)
         try:
@@ -744,7 +830,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if what == 'state':
             job = session.job
             return self.send(200, {'version': core.__version__, 'folder': str(Path.cwd()), 'home': str(Path.home()), 'can_show': can_show_folders(),
-                                   'bag': session.overview, 'job': job and job.as_dict()})
+                                   'bag': session.overview, 'found': session.list_found(), 'job': job and job.as_dict()})
         if what == 'job':
             return self.send(200, session.job.as_dict() if session.job else None)
         if what == 'folder':
@@ -752,7 +838,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if what == 'bag':
             if not session.overview:
                 raise BagError('No bag is open.')
-            return self.send(200, session.overview)
+            return self.send(200, session.overview_for(q.get('target')))
         if what in ('activity', 'topic', 'message', 'image'):
             with session.using_bag():
                 if what == 'activity':
@@ -768,6 +854,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         session = self.server.session
         if what == 'open':
             return self.send(200, session.start('open', session.open, q['path'] + ''))
+        if what == 'find':
+            return self.send(200, session.start('find', session.find, q['path'] + ''))
+        if what in ('batch', 'batch-command'):
+            plan = session.plan_batch(**q)
+            if what == 'batch-command':
+                return self.send(200, {'command': plan[-1], 'earlier': session.earlier(*plan)})
+            return self.send(200, session.start('batch', session.export_batch, *plan))
         if what == 'stop':
             if session.job:
                 session.job.stop = True

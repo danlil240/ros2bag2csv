@@ -3529,7 +3529,8 @@ def command_export_all(args):
         raise BagError(nothing_found(search))
     plan = list(zip(search.bags, export_places(search, target)))
     for pattern in args.without or ():
-        hits = [b.title for b in search.bags if b.title == pattern or fnmatch.fnmatchcase(b.title, pattern)]
+        names = [b.title for b in search.bags]
+        hits = [pattern] if pattern in names else [t for t in names if fnmatch.fnmatchcase(t, pattern)]  # a name may contain [ or *
         if not hits:
             raise BagError('No bag matches "%s". There are:\n%s' % (pattern, '\n'.join('  ' + b.title for b in search.bags)))
         plan = [(b, out) for b, out in plan if b.title not in hits]
@@ -3908,11 +3909,15 @@ def choose_bag():
 
 def fresh_folder(name, bases=(Path('.'),)):
     """A folder that does not exist yet, in the first of the bases that is not read-only or else in the home folder."""
-    base = next((b for b in bases if os.access(str(b), os.W_OK)), Path.home())
-    n, path = 1, base / name
+    return unused(next((b for b in bases if os.access(str(b), os.W_OK)), Path.home()) / name)
+
+
+def unused(folder):
+    """This folder if it is empty or does not exist, else the same with _2, _3 ..."""
+    n, path = 1, folder
     while path.exists() and not (path.is_dir() and not any(path.iterdir())):
         n += 1
-        path = base / ('%s_%d' % (name, n))
+        path = folder.with_name('%s_%d' % (folder.name, n))
     return path
 
 

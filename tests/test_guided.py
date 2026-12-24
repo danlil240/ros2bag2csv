@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
-from bagkit import T0, Cdr, imu_like, make_db, read_csv
+from bagkit import pose_mcap, T0, Cdr, imu_like, make_db, read_csv
 
 pty = pytest.importorskip('pty')
 SCRIPT = Path(__file__).resolve().parent.parent / 'ros2bag2csv.py'
@@ -367,3 +367,20 @@ def test_a_mistyped_command_is_explained(tmp_path, run, capsys):
     with pytest.raises(SystemExit):
         run('exprot', tmp_path)
     assert 'exprot' in capsys.readouterr().err
+
+
+def test_mcap_bags_are_found_and_exported(tmp_path):
+    pose_mcap(tmp_path / 'run' / 'run_0.mcap')
+    t = Terminal(cwd=tmp_path)
+    t.expect('Which bag?')
+    t.expect('run/')
+    t.send(ENTER)
+    t.expect('What do you want to do?')
+    t.send(ENTER)
+    t.expect('What should be exported?')
+    t.send(ENTER)
+    t.expect('Exported 40 messages from 2 topics')
+    t.expect('What do you want to do?')
+    t.send('q')
+    assert t.finish() == 0
+    assert (tmp_path / 'run_export' / 'robot__pose.csv').exists()

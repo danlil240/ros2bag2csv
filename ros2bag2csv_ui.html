@@ -581,11 +581,11 @@ function showStart(folder) {
   document.title = 'ros2bag2csv';
   $('path').textContent = '';
   $('other').hidden = true;
-  const input = el('input', {type: 'text', class: 'mono', placeholder: 'Path of a bag folder or a .db3 file', 'aria-label': 'Path of the bag', spellcheck: 'false'});
+  const input = el('input', {type: 'text', class: 'mono', placeholder: 'Path of a bag folder, a .db3 or an .mcap file', 'aria-label': 'Path of the bag', spellcheck: 'false'});
   const list = folderList(openBag);
   const known = recent.get();
   $('main').replaceChildren(el('div', {class: 'start'},
-    el('div', {class: 'notices'}), el('h1', {}, 'Open a bag'), el('p', {class: 'dim'}, host ? 'Choose one below, or drop it on this window. ' : '', 'Recordings are never changed. Damaged bags are repaired in a temporary copy.'),
+    el('div', {class: 'notices'}), el('h1', {}, 'Open a bag'), el('p', {class: 'dim'}, host ? 'Choose one below, or drop it on this window. ' : '', 'Recordings are never changed. Damaged bags are repaired without touching the original.'),
     el('form', {onsubmit: e => { e.preventDefault(); if (input.value.trim()) openBag(input.value); }}, input, el('button', {class: 'button main', 'data-idle': true}, 'Open')),
     list,
     el('div', {class: 'below'}, el('button', {class: 'button', id: 'find', 'data-idle': true, onclick: () => findBags(list.path)}, 'Export all bags in this folder'),
@@ -700,11 +700,12 @@ function bagNotices() {
   const bag = app.bag, out = [];
   const save = label => el('button', {class: 'button', 'data-idle': true, onclick: recover}, label);
   if (bag.damage.length) {
-    out.push(notice('warn', 'This bag is damaged. You are looking at a repaired copy' + (bag.lost ? ', and some messages are lost.' : '. Nothing was lost.'),
+    out.push(notice('warn', 'This bag is damaged. You are looking at a repaired copy' + (bag.lost ? ', and some messages are lost or damaged.' : '. Nothing was lost.'),
       [...bag.damage, ...bag.repair], [save('Save the repaired bag')]));
   } else if (bag.notes.length) {
     out.push(notice('', 'The recording was not closed properly', bag.notes, [save('Save a clean copy')]));
   }
+  if (bag.remarks.length) out.push(notice('', bag.remarks[0], bag.remarks.slice(1)));
   if (bag.metadata.length) {
     out.push(notice('warn', bag.metadata[0], bag.metadata.slice(1), [el('button', {class: 'button', 'data-idle': true, onclick: rebuild}, 'Rebuild metadata.yaml')]));
   }
@@ -721,7 +722,7 @@ async function rebuild() {
   tell('good', job.result.file ? 'Wrote ' + job.result.file + (job.result.backup ? '. The old file was kept as ' + job.result.backup + '.' : '') : 'metadata.yaml is already correct.');
 }
 async function recover() {
-  const out = await askFolder('Save the repaired bag', 'A new folder with clean .db3 files and a matching metadata.yaml, ready for ros2 bag play.', app.bag.repaired_out, 'Save', true);
+  const out = await askFolder('Save the repaired bag', 'A new folder with clean files and a matching metadata.yaml, ready for ros2 bag play.', app.bag.repaired_out, 'Save', true);
   if (!out) return;
   const job = await run('recover', {out});
   if (!job) return;
@@ -1091,7 +1092,7 @@ function paintBag(path) {  // what is known about the export of one bag
   if (many.now === path) kind = 'now';
   else if (line) [kind, why] = [line.state, line.notes.join(' ')];
   else if (earlier && many.chosen.has(path)) [kind, why] = many.force ? ['', ''] : earlier;
-  const partly = kind === 'before' && !line.complete || kind === 'same' && why;  // exported earlier, with something missing
+  const partly = kind === 'before' && !line.complete || kind === 'same' && !earlier[2];  // exported earlier, with something missing
   at.state.className = 'state ' + (partly ? 'incomplete' : {before: 'done', same: 'done'}[kind] || kind);
   at.state.replaceChildren(...(kind ? [el('i', {'aria-hidden': 'true'}, partly ? '!' : STATES[kind][0]), STATES[kind][1]] : earlier && many.force && !line ? ['will be replaced'] : []));
   at.why.textContent = why;
@@ -1140,8 +1141,7 @@ function refreshSeveral() {
   tickAll();
   if ($('pick').hidden && app.place.on) requestAnimationFrame(() => { if ($('target')) $('target').scrollLeft = 1e5; });  // the end of the path says more than its start
   $('pick').hidden = !app.place.on;
-  const example = ((chosen[0] || bags[0]).title.replace(/\.db3(\.zstd?)?$/, '') + '_export');
-  $('where').textContent = app.place.on ? 'Subfolders are kept, for example ' + example : 'For example ' + example;
+  $('where').textContent = (app.place.on ? 'Subfolders are kept, for example ' : 'For example ') + (chosen[0] || bags[0]).place;
   $('go').disabled = busy || !chosen.length;
   $('go').textContent = chosen.length ? 'Export ' + plural(chosen.length, 'bag') : 'Export';
   const seen = chosen.map(b => many.earlier[b.path]).filter(e => e && e[0] !== 'unfinished');

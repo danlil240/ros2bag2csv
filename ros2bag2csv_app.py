@@ -3,11 +3,12 @@
 
   python3 ros2bag2csv_app.py               opens the app
   python3 ros2bag2csv_app.py my_bag        opens it with this bag
-  python3 ros2bag2csv_app.py --install     adds it to the app menu, and to "Open with" for .db3 files
+  python3 ros2bag2csv_app.py --install     adds it to the app menu, and to "Open with" for .db3 and .mcap files
 """
 # The window shows the page of ros2bag2csv_ui.py, served inside this process. What belongs to the desktop is done here:
 # title bar, file dialogs, dropped files, windows, and what was opened before.
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -40,9 +41,8 @@ from ros2bag2csv_ui import core  # noqa: E402
 
 NAME = 'ros2bag2csv'
 APP_ID = 'org.ros2bag2csv.App'
-MIME = 'application/x-ros2-bag'
+KINDS = {'application/x-ros2-bag': '*.db3', 'application/x-mcap': '*.mcap'}
 ICON = HERE / 'ros2bag2csv.svg'
-BAG_FILE = re.compile(r'\.db3(\.zstd?)?$')
 URI_LIST = 'text/uri-list'
 
 
@@ -88,14 +88,11 @@ def save_state(**changes):
 def whole_bag(path):
     """The folder of the bag if this is one of its files, else the path itself."""
     path = Path(os.path.abspath(path))
-    if BAG_FILE.search(path.name) and path.is_file():
-        try:
-            around = ui.list_folder(str(path.parent))
-        except (core.BagError, OSError):
-            return str(path)
-        files = [e for e in around['entries'] if e['kind'] == 'bag' and not e['folder']]
-        if around['is_bag'] or len(files) == 1 and re.sub(r'_\d+$', '', BAG_FILE.sub('', path.name)) == path.parent.name:
-            return str(path.parent)
+    if core.BAG_FILE.search(path.name) and path.is_file():
+        with contextlib.suppress(core.BagError, OSError):
+            parts = [p.name for p in core.bag_files(path.parent)[1]]  # a converted copy in the same folder is not part of the bag
+            if ui.list_folder(str(path.parent))['is_bag'] and (path.name in parts or path.name.rsplit('.', 1)[0] in parts):
+                return str(path.parent)
     return str(path)
 
 
@@ -126,7 +123,7 @@ class Window(Gtk.ApplicationWindow):
         self.home = Gtk.Button.new_from_icon_name('go-previous-symbolic', Gtk.IconSize.BUTTON)
         self.home.set_tooltip_text('Back to the list of bags')
         self.home.connect('clicked', lambda _: self.run("document.getElementById('other').click()"))
-        self.open_button = Gtk.Button(label='Open', tooltip_text='Open a .db3 file (Ctrl+O)', action_name='win.open')
+        self.open_button = Gtk.Button(label='Open', tooltip_text='Open a .db3 or .mcap file (Ctrl+O)', action_name='win.open')
         menu = Gio.Menu()
         menu.append('New window', 'app.new')
         menu.append('About ' + NAME, 'app.about')
@@ -260,7 +257,7 @@ class Window(Gtk.ApplicationWindow):
         dialog.set_modal(True)
         dialog.set_current_folder(folder if os.path.isdir(folder) else str(Path.home()))
         if file:
-            for name, patterns in (('ROS 2 bags (.db3)', ('*.db3', '*.db3.zst', '*.db3.zstd')), ('All files', ('*',))):
+            for name, patterns in (('ROS 2 bags (.db3, .mcap)', [k + z for k in KINDS.values() for z in ('', '.zst', '.zstd')]), ('All files', ('*',))):
                 choice = Gtk.FileFilter()
                 choice.set_name(name)
                 for pattern in patterns:
@@ -405,17 +402,22 @@ Exec=%(command)s %%F
 Icon=%(id)s
 Terminal=false
 Categories=Development;
-Keywords=ros;ros2;rosbag;bag;db3;csv;export;
+Keywords=ros;ros2;rosbag;bag;db3;mcap;csv;export;
 MimeType=%(mime)s;
 StartupNotify=true
 StartupWMClass=%(id)s
 '''
 KIND = '''<?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="%s">
+  <mime-type type="application/x-ros2-bag">
     <comment>ROS 2 bag</comment>
     <sub-class-of type="application/vnd.sqlite3"/>
     <glob pattern="*.db3"/>
+  </mime-type>
+  <mime-type type="application/x-mcap">
+    <comment>MCAP recording</comment>
+    <magic priority="60"><match type="string" offset="0" value="\\x89MCAP0\\r\\n"/></magic>
+    <glob pattern="*.mcap"/>
   </mime-type>
 </mime-info>
 '''
@@ -425,9 +427,9 @@ def menu_files(root):
     def quoted(word):  # two layers of escaping: for the command, and for the text in the file
         return '"%s"' % re.sub(r'(["`$\\])', r'\\\1', word).replace('\\', '\\\\').replace('%', '%%')
     command = ' '.join(quoted(w) for w in (sys.executable, str(Path(__file__).resolve())))
-    return {root / 'applications' / (APP_ID + '.desktop'): ENTRY % {'name': NAME, 'command': command, 'id': APP_ID, 'mime': MIME},
+    return {root / 'applications' / (APP_ID + '.desktop'): ENTRY % {'name': NAME, 'command': command, 'id': APP_ID, 'mime': ';'.join(KINDS)},
             root / 'icons' / 'hicolor' / 'scalable' / 'apps' / (APP_ID + '.svg'): ICON.read_text('utf-8') if ICON.is_file() else '',
-            root / 'mime' / 'packages' / (APP_ID + '.xml'): KIND % MIME}
+            root / 'mime' / 'packages' / (APP_ID + '.xml'): KIND}
 
 
 def refresh_menus(root):
@@ -461,7 +463,7 @@ def uninstall(root=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='ros2bag2csv_app.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('bags', nargs='*', metavar='BAG', help='bag folder or .db3 file to open')
+    parser.add_argument('bags', nargs='*', metavar='BAG', help='bag folder, .db3 file or .mcap file to open')
     parser.add_argument('--install', action='store_true', help='add the app to the app menu of this user')
     parser.add_argument('--uninstall', action='store_true', help='remove it from there')
     args = parser.parse_args(argv)

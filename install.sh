@@ -55,7 +55,7 @@ install() {
     say 'Installed ros2bag2csv:'
     say "  Command      $command"
     if problem=$("$python" "$app/ros2bag2csv_app.py" --install 2>&1); then
-        say '  App menu     ros2bag2csv, also under "Open with" for .db3 files'
+        say '  App menu     ros2bag2csv, also under "Open with" for .db3 and .mcap files'
     else
         say '  App menu     not added, because the desktop app cannot run here yet. The other commands work.'
         say "$problem" | sed 's/^/    /'

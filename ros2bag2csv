@@ -7,7 +7,7 @@ python=/usr/bin/python3  # the app needs the GTK packages of the system, which t
 
 usage() {
     cat <<'TEXT'
-ros2bag2csv - look into ROS 2 .db3 bags, repair them and export them to CSV or JSON Lines
+ros2bag2csv - look into ROS 2 bags, repair them and export them to CSV or JSON Lines
 
   ros2bag2csv [BAG ...]        opens the desktop app
   ros2bag2csv browser [BAG]    opens the same view in the browser
@@ -19,7 +19,7 @@ ros2bag2csv - look into ROS 2 .db3 bags, repair them and export them to CSV or J
   ros2bag2csv recover BAG      writes a clean copy of a damaged bag
   ros2bag2csv metadata BAG     rebuilds a missing or broken metadata.yaml
 
-BAG is a bag folder or a .db3 / .db3.zstd file. The bag itself is never changed.
+BAG is a bag folder, or a .db3, .mcap, .db3.zstd or .mcap.zstd file. The bag itself is never changed.
 Options of a command:  ros2bag2csv export --help
 TEXT
 }

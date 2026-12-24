@@ -275,11 +275,10 @@ def test_large_binary_can_be_left_out(tmp_path, run):
     assert not [p for p in (tmp_path / 'out').iterdir() if p.is_dir()]
 
 
-def test_mcap_and_missing_paths_get_a_clear_message(tmp_path, run):
+def test_missing_paths_get_a_clear_message(tmp_path, run):
     (tmp_path / 'm').mkdir()
-    (tmp_path / 'm' / 'x.mcap').write_bytes(b'\x89MCAP0\r\n')
     code, text = run('info', tmp_path / 'm')
-    assert code == 1 and 'MCAP' in text
+    assert code == 1 and 'no .mcap files' in text
     code, text = run('info', tmp_path / 'nope')
     assert code == 1 and 'does not exist' in text
 

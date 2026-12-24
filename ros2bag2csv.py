@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ros2bag2csv - export, inspect and repair ROS 2 .db3 bags. No ROS and no pip packages needed.
+"""ros2bag2csv - export, inspect and repair ROS 2 bags (.db3 and .mcap). No ROS and no pip packages needed.
 
   ros2bag2csv.py [BAG]                   guided mode: asks what to do
   ros2bag2csv.py info     BAG            what is in the bag, and is it healthy
@@ -8,7 +8,7 @@
   ros2bag2csv.py recover  BAG            write a clean copy of a damaged bag
   ros2bag2csv.py metadata BAG            rebuild a missing or broken metadata.yaml
 
-BAG is a bag folder or a .db3 / .db3.zstd file. The bag itself is never changed.
+BAG is a bag folder, or a .db3, .mcap, .db3.zstd or .mcap.zstd file. The bag itself is never changed.
 """
 from __future__ import annotations
 
@@ -21,9 +21,10 @@ import csv
 import datetime
 import errno
 import fnmatch
-import hashlib
 import glob
+import hashlib
 import heapq
+import io
 import itertools
 import json
 import math
@@ -40,10 +41,14 @@ import time
 import traceback
 import urllib.parse
 import zlib
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 EXIT_OK, EXIT_ERROR, EXIT_INCOMPLETE, EXIT_INTERRUPTED = 0, 1, 3, 130
 NS = 10 ** 9
@@ -309,11 +314,12 @@ def definition_files(root):
 
 
 def definitions_digest(path):
-    """A short text that changes when one of the interface files below a folder does."""
+    """A short text that changes when one of the interface files below a folder does. Where the folder is does not matter."""
     digest = hashlib.sha256()
     with contextlib.suppress(OSError):  # whoever reads the definitions says what is wrong
         for p in definition_files(Path(path)):
-            digest.update(('%s\0' % '/'.join(p.parts[-3:])).encode('utf-8', 'surrogateescape') + hashlib.sha256(p.read_bytes()).digest())
+            name = '/'.join(p.parts[-3:]) if p.parent.name in ('msg', 'srv', 'action') else p.name  # with the package, as FolderSource reads it
+            digest.update((name + '\0').encode('utf-8', 'surrogateescape') + hashlib.sha256(p.read_bytes()).digest())
     return digest.hexdigest()[:16]
 
 
@@ -362,7 +368,7 @@ class InstalledRosSource:
             return self.types[name]
         parts = name.split('/')
         found = None
-        if len(parts) == 3:
+        if len(parts) == 3 and all(re.fullmatch(r'\w+', p) for p in parts):  # in a damaged bag the name can be anything
             package, kind, stem = parts
             stems = [stem] if kind == 'msg' else [stem.rsplit('_', 1)[0], stem]
             for path in (s / package / kind / ('%s.%s' % (st, e)) for s in self.shares for st in stems for e in (kind, 'idl')):
@@ -927,6 +933,7 @@ class Workspace:
 
     def __init__(self):
         self.dirs = []
+        self.unpacked = collections.OrderedDict()  # parts of the compressed files that are in use
         atexit.register(self.close)
 
     def file(self, name, size):
@@ -952,44 +959,65 @@ ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 LAST_TIME = 4 * 10 ** 18  # the year 2096
 
 
-class Zstd:
-    """zstd through whatever this computer has: Python 3.14, a pip package or the zstd program."""
-    _open = None
+class Unpacker:
+    """Undoes a compression with whatever this computer has: a Python module or the program."""
 
-    @classmethod
-    def opener(cls):
-        if cls._open is None:
-            for module in ('compression.zstd', 'backports.zstd', 'pyzstd', 'zstandard'):
+    def __init__(self, program, modules, install):
+        self.program, self.modules, self.install = program, modules, install
+        self._open = None
+
+    def opener(self):
+        if self._open is None:
+            for module in self.modules:
                 try:
                     found = __import__(module, fromlist=['x'])
                 except ImportError:
                     continue
-                cls._open = lambda f: found.open(f, 'rb')
+                self._open = lambda f: found.open(f, 'rb')
                 break
             else:
-                if not shutil.which('zstd'):
-                    raise BagError('This bag is zstd compressed. Install one of these and try again: Python 3.14, '
-                                   '"pip install zstandard", or the "zstd" program (sudo apt install zstd).')
-                cls._open = False
-        return cls._open
+                if not shutil.which(self.program):
+                    raise BagError('This bag is %s compressed. Install one of these and try again: %s, or the "%s" program (sudo apt install %s).'
+                                   % (self.program, self.install, self.program, self.program))
+                self._open = False
+        return self._open
 
-    @classmethod
-    def decompress(cls, data):
-        opener = cls.opener()
+    def decompress(self, data):
+        opener = self.opener()
         if not opener:
-            return subprocess.run(['zstd', '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout
-        import io
+            return subprocess.run([self.program, '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout
         with opener(io.BytesIO(data)) as f:
             return f.read()
 
-    @classmethod
-    def decompress_file(cls, source, target):
+    def partly(self, data):
+        """Returns (what can be unpacked, None or a text that says why this is only the first part)."""
+        opener = self.opener()
+        if not opener:
+            done = subprocess.run([self.program, '-dcq'], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return done.stdout, self._failure(done)
+        try:
+            return self.decompress(data), None
+        except Exception:  # each module has its own error class
+            out = bytearray()
+        try:
+            with opener(io.BytesIO(data)) as f:
+                while True:
+                    block = f.read(4096)
+                    if not block:
+                        return bytes(out), 'the data is damaged'
+                    out += block
+        except Exception as e:
+            return bytes(out), str(e) or type(e).__name__
+
+    def _failure(self, done):
+        return (done.stderr.decode('utf-8', 'replace').strip() or self.program + ' failed') if done.returncode else None
+
+    def decompress_file(self, source, target):
         """Returns None, or a text that says why only the first part could be unpacked."""
-        opener = cls.opener()
+        opener = self.opener()
         with open(target, 'wb') as out:
             if not opener:
-                done = subprocess.run(['zstd', '-dcq', str(source)], stdout=out, stderr=subprocess.PIPE)
-                return done.stderr.decode('utf-8', 'replace').strip() or 'zstd failed' if done.returncode else None
+                return self._failure(subprocess.run([self.program, '-dcq', str(source)], stdout=out, stderr=subprocess.PIPE))
             try:
                 with open(source, 'rb') as raw, opener(raw) as f:
                     while True:
@@ -997,8 +1025,12 @@ class Zstd:
                         if not block:
                             return None
                         out.write(block)
-            except Exception as e:  # each backend has its own error class
+            except Exception as e:
                 return str(e) or type(e).__name__
+
+
+Zstd = Unpacker('zstd', ('compression.zstd', 'backports.zstd', 'pyzstd', 'zstandard'), 'Python 3.14, "pip install zstandard"')
+Lz4 = Unpacker('lz4', ('lz4.frame',), '"pip install lz4"')
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1201,6 +1233,11 @@ class Garbage(sqlite3.DatabaseError):
 
 class DbFile:
     """One .db3 file, opened read-only. Anything that would write is done on a copy."""
+    storage = 'sqlite3'
+    left_out = ()  # topics that are not ROS 2 data: (name, encoding)
+    left_out_counts = {}  # and how many messages they have: {name: count}
+    version = 0    # of the metadata, if the recording itself names it
+    remarks = ()   # those of the notes that say nothing about the state of the file
 
     def __init__(self, path, workspace):
         self.path = Path(path)
@@ -1328,9 +1365,7 @@ class DbFile:
         if 'metadata' in tables:
             row = run('SELECT metadata FROM metadata ORDER BY id DESC LIMIT 1').fetchone()
             self.metadata_text = row[0] if row else ''
-        for tid, *rest in run('SELECT topic_id,min(id),max(id),count(*),min(timestamp),max(timestamp) '
-                              'FROM messages NOT INDEXED GROUP BY topic_id'):
-            self.stats[tid] = tuple(rest)
+        self._read_stats()
         texts = [v for t in self.topics.values() for v in t] + [v for d in self.definitions for v in d] + [self.distro, self.metadata_text]
         numbers = [self.schema, *self.topics, *self.stats] + [v for s in self.stats.values() for v in s]
         if not all(isinstance(v, str) for v in texts) or not all(isinstance(v, int) for v in numbers):
@@ -1339,6 +1374,17 @@ class DbFile:
             raise Garbage('some time stamps are garbage')
         first = run('SELECT data FROM messages LIMIT 1').fetchone()
         self.packed_messages = bool(first) and isinstance(first[0], bytes) and first[0][:4] == ZSTD_MAGIC
+
+    def _read_stats(self):
+        self.stats = {}
+        for tid, *rest in self.conn.execute('SELECT topic_id,min(id),max(id),count(*),min(timestamp),max(timestamp) '
+                                            'FROM messages NOT INDEXED GROUP BY topic_id'):
+            self.stats[tid] = tuple(rest)
+
+    @property
+    def unsaved(self):
+        """Did the recorder leave this file in a state that a clean copy would improve, although it can be read?"""
+        return bool(self.notes)
 
     def verify(self):
         """Reads every message once. Returns False if that is not possible."""
@@ -1377,6 +1423,19 @@ class DbFile:
                                      'ON m.id=o.message ORDER BY o.rowid'):
             yield row
 
+    def write_clean(self, target, bag):
+        """Writes the file, with all repairs, in a form that ROS 2 can open."""
+        self.close()
+        shutil.copyfile(self.open_path, target)
+        for ending in ('-wal', '-journal'):
+            side = Path(str(self.open_path) + ending)
+            if side.exists() and side.stat().st_size and not self.salvaged:
+                shutil.copyfile(side, str(target) + ending)
+        db = sqlite3.connect(str(target), isolation_level=None)
+        db.execute('PRAGMA journal_mode=DELETE').fetchone()
+        db.close()
+        self._connect()
+
     def close(self):
         if self.conn:
             self.conn.close()
@@ -1395,35 +1454,840 @@ def unpack(data):
     return data if isinstance(data, bytes) else str(data).encode()
 
 
+# ---------------------------------------------------------------------------------------------
+# Reading .mcap files
+# ---------------------------------------------------------------------------------------------
+# An .mcap file is a row of records: a number for the kind, the length, the content. rosbag2 collects its
+# messages in chunks of about 0.8 MB, which may be compressed, and writes a summary with an index at the end.
+# File format: https://mcap.dev/spec
+
+MCAP_MAGIC = b'\x89MCAP0\r\n'
+(M_HEADER, M_FOOTER, M_SCHEMA, M_CHANNEL, M_MESSAGE, M_CHUNK, M_MESSAGE_INDEX, M_CHUNK_INDEX, M_ATTACHMENT, M_ATTACHMENT_INDEX,
+ M_STATISTICS, M_METADATA, M_METADATA_INDEX, M_SUMMARY_OFFSET, M_DATA_END) = range(1, 16)
+MCAP_EXACT = {M_FOOTER: 20, M_SUMMARY_OFFSET: 17, M_DATA_END: 4}  # the size of records that never change
+MCAP_LEAST = {M_MESSAGE: 22, M_CHUNK_INDEX: 64, M_ATTACHMENT_INDEX: 48, M_STATISTICS: 46, M_METADATA_INDEX: 20}
+MCAP_START = re.compile(rb'[\x01-\x0f][\s\S]{5}\0\0\0')  # the start of a record that is smaller than 1 TB
+UNPACKERS = {'zstd': Zstd, 'lz4': Lz4}
+UNPACKED_BYTES = 64_000_000  # this much of the compressed chunks stays unpacked in memory
+
+
+def u64(buf, at):
+    return int.from_bytes(buf[at:at + 8], 'little')
+
+
+def mcap_text(buf, at, stop):
+    """Reads a text: (text, position behind it)"""
+    end = at + 4 + int.from_bytes(buf[at:at + 4], 'little')
+    if end > stop:
+        raise ValueError('a text is longer than its record')
+    return bytes(buf[at + 4:end]).decode('utf-8'), end
+
+
+class Chunk:
+    """A part of the file with messages, and what is known about it."""
+
+    def __init__(self, buf, pos, stop, cut=False):
+        if stop - pos < 49:
+            raise ValueError('a chunk is too short')
+        self.pos, self.stop = pos, stop
+        self.start, self.end, self.raw, self.crc = struct.unpack_from('<QQQI', buf, pos + 9)
+        self.how, at = mcap_text(buf, pos + 37, stop)
+        self.data, self.size = at + 8, u64(buf, at)
+        if self.data + self.size > stop:
+            if not cut:
+                raise ValueError('a chunk is longer than its record')
+            self.size = max(0, stop - self.data)
+        self.broken = cut  # not everything in it can be read
+        self.checked = not self.crc  # its checksum is right, or it has none
+
+
+Channel = collections.namedtuple('Channel', 'name schema encoding metadata raw')
+
+
+class McapReader:
+    """The records of one .mcap file. A message is found by the number of its chunk (-1: outside of chunks) and its offset there."""
+
+    def __init__(self, path, unpacked=None):
+        import mmap
+        with open(path, 'rb') as file:  # the map stays when the file is closed
+            self.size = os.fstat(file.fileno()).st_size
+            self.map = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) if self.size else b''
+        self.begins = self.map[:8] == MCAP_MAGIC
+        self.closed = False    # there is a sound summary at the end
+        self.finished = False  # the recorder wrote everything it had
+        self.schemas = {}      # id -> (name, encoding, text, record)
+        self.channels = {}     # id -> Channel
+        self.metadata = ''     # what rosbag2 wrote about the bag, the newest one
+        self.expected = None   # number of messages according to the statistics
+        self.chunks = []
+        self.others = []       # (kind, position, end) of attachments and of metadata that is not from rosbag2
+        self.unpacked = collections.OrderedDict() if unpacked is None else unpacked  # (reader, chunk number) -> data, shared by the files of a bag
+
+    def close(self):
+        self._forget()
+        if self.size:
+            self.map.close()
+
+    def _forget(self):
+        for key in [k for k in self.unpacked if k[0] == id(self)]:
+            del self.unpacked[key]
+
+    def _checksum(self, start, end):
+        with memoryview(self.map) as whole, whole[start:end] as part:
+            return zlib.crc32(part)
+
+    # Records
+
+    def _end(self, buf, pos, end, inside, strict=False):
+        """The end of the record at pos, or 0 if there is no sound one. strict: for a place that may not be the start of a record at all."""
+        if pos + 9 > end:
+            return 0
+        kind, size = buf[pos], u64(buf, pos + 1)
+        at, stop = pos + 9, pos + 9 + size
+        if stop > end or not kind or strict and kind > M_DATA_END or inside and kind not in (M_SCHEMA, M_CHANNEL, M_MESSAGE):
+            return 0
+        if size != MCAP_EXACT.get(kind, size) or size < MCAP_LEAST.get(kind, 0):
+            return 0
+        if kind == M_MESSAGE:
+            if strict and (not u64(buf, at + 6) < LAST_TIME or self.channels and int.from_bytes(buf[at:at + 2], 'little') not in self.channels):
+                return 0
+            return stop
+        try:
+            if kind == M_CHUNK:
+                if strict and Chunk(buf, pos, stop).how not in ('', *UNPACKERS):
+                    return 0
+                Chunk(buf, pos, stop)
+            elif kind == M_MESSAGE_INDEX:
+                length = int.from_bytes(buf[at + 2:at + 6], 'little')
+                if size < 6 or length % 16 or 6 + length > size:
+                    return 0
+            elif kind in (M_HEADER, M_SCHEMA, M_CHANNEL, M_METADATA, M_ATTACHMENT):
+                self._parse(buf, kind, pos, stop)
+        except (ValueError, struct.error):
+            return 0
+        return stop
+
+    @staticmethod
+    def _parse(buf, kind, pos, stop):
+        """The content of a record as a tuple. Raises ValueError if it makes no sense."""
+        at = pos + 9
+        if kind == M_HEADER:
+            profile, at = mcap_text(buf, at, stop)
+            return profile, mcap_text(buf, at, stop)[0]
+        if kind == M_SCHEMA:
+            name, more = mcap_text(buf, at + 2, stop)
+            encoding, more = mcap_text(buf, more, stop)
+            end = more + 4 + int.from_bytes(buf[more:more + 4], 'little')
+            if end > stop:
+                raise ValueError('a definition is longer than its record')
+            text = bytes(buf[more + 4:end])  # Protobuf and others have definitions that are not text
+            return int.from_bytes(buf[at:at + 2], 'little'), (name, encoding, text.decode('utf-8') if encoding[:4] == 'ros2' else text, bytes(buf[pos:stop]))
+        if kind == M_CHANNEL:
+            name, more = mcap_text(buf, at + 4, stop)
+            encoding, more = mcap_text(buf, more, stop)
+            number, schema = struct.unpack_from('<HH', buf, at)
+            return number, Channel(name, schema, encoding, McapReader._pairs(buf, more, stop), bytes(buf[pos:stop]))
+        if kind == M_METADATA:
+            name, more = mcap_text(buf, at, stop)
+            return name, McapReader._pairs(buf, more, stop)
+        if kind == M_ATTACHMENT:
+            name, more = mcap_text(buf, at + 16, stop)
+            media, more = mcap_text(buf, more, stop)
+            size = u64(buf, more)
+            if more + 8 + size + 4 > stop:
+                raise ValueError('an attachment is longer than its record')
+            return struct.unpack_from('<QQ', buf, at) + (size, name, media)
+        raise ValueError('unexpected record')
+
+    @staticmethod
+    def _pairs(buf, at, stop):
+        end = at + 4 + int.from_bytes(buf[at:at + 4], 'little')
+        if end > stop:
+            raise ValueError('a table is longer than its record')
+        pairs, at = {}, at + 4
+        while at < end:
+            key, at = mcap_text(buf, at, end)
+            pairs[key], at = mcap_text(buf, at, end)
+        return pairs
+
+    def _records(self, buf, pos, end, inside, lost):
+        """Yields (kind, position, end) of the records. Garbage between them is skipped and counted, and so is a record that is cut off."""
+        while pos < end:
+            stop = self._end(buf, pos, end, inside)
+            if stop:
+                yield buf[pos], pos, stop
+                pos = stop
+                continue
+            following, what = None, 'skipped_bytes'
+            if not inside and buf[pos] == M_CHUNK:  # the file may end within a chunk, or its length is garbage
+                with contextlib.suppress(ValueError):
+                    chunk = Chunk(buf, pos, end, cut=True)
+                    if not chunk.how and self._end(buf, chunk.data, end, True, strict=True):
+                        following, what = chunk.data, 'cut_bytes'  # its records can be read as if there were no chunk
+                    elif chunk.how in UNPACKERS and self._resume(buf, pos + 1, end, inside) == end:
+                        yield M_CHUNK, pos, end
+                        following, what = end, 'cut_bytes'
+            following = following or self._resume(buf, pos + 1, end, inside)
+            if following == end and not inside and (end - pos < 9 or 0 < buf[pos] <= M_DATA_END and pos + 9 + u64(buf, pos + 1) > end):
+                what = 'cut_bytes'
+            lost[what] += following - pos
+            pos = following
+
+    def _resume(self, buf, pos, end, inside):
+        """The next place where two sound records follow each other, or where one ends exactly at the end."""
+        while True:
+            found = MCAP_START.search(buf, pos, end)
+            if not found:
+                return end
+            stop = self._end(buf, found.start(), end, inside, strict=True)
+            if stop and (stop == end or self._end(buf, stop, end, inside, strict=True)):
+                return found.start()
+            pos = found.start() + 1
+
+    def _note(self, buf, kind, pos, stop):
+        """Remembers what a record says, unless it is a message or an index."""
+        if kind == M_SCHEMA:
+            number, schema = self._parse(buf, kind, pos, stop)
+            self.schemas.setdefault(number, schema)
+        elif kind == M_CHANNEL:
+            number, channel = self._parse(buf, kind, pos, stop)
+            self.channels.setdefault(number, channel)
+        elif kind == M_STATISTICS:
+            self.expected = u64(buf, pos + 9)
+        elif kind == M_METADATA and self._parse(buf, kind, pos, stop)[0] == 'rosbag2':
+            self.metadata = self._parse(buf, kind, pos, stop)[1].get('serialized_metadata') or self.metadata
+        elif kind in (M_METADATA, M_ATTACHMENT):
+            self.others.append((kind, pos, stop))
+
+    # The way with the index
+
+    def summary(self):
+        """Reads the end of the file. Returns the position and the message indexes of every chunk, or None if there is no sound end."""
+        end = self.size - 37
+        if end < 8 or self.map[-8:] != MCAP_MAGIC or self._end(self.map, end, self.size - 8, False) != self.size - 8 or self.map[end] != M_FOOTER:
+            return None
+        begin, _, crc = struct.unpack_from('<QQI', self.map, end + 9)
+        if not begin:
+            self.closed = True
+            return []
+        if not 8 <= begin <= end or crc and zlib.crc32(self.map[begin:self.size - 12]) != crc:
+            return None
+        lost, found, elsewhere = collections.Counter(), [], []
+        for kind, pos, stop in self._records(self.map, begin, end, False, lost):
+            if kind == M_CHUNK_INDEX:
+                where, length, size = struct.unpack_from('<QQI', self.map, pos + 25)
+                if pos + 45 + size > stop or size % 10:
+                    return None
+                found.append((where, length, [o for _, o in struct.iter_unpack('<HQ', self.map[pos + 45:pos + 45 + size])]))
+            elif kind in (M_METADATA_INDEX, M_ATTACHMENT_INDEX):
+                elsewhere.append((M_METADATA if kind == M_METADATA_INDEX else M_ATTACHMENT, *struct.unpack_from('<QQ', self.map, pos + 9)))
+            else:
+                self._note(self.map, kind, pos, stop)
+        if lost:
+            return None
+        for kind, pos, length in elsewhere:
+            if self._end(self.map, pos, end, False) != pos + length or self.map[pos] != kind:
+                return None
+            self._note(self.map, kind, pos, pos + length)
+        self.closed = self.finished = True
+        return sorted(found)
+
+    def indexed(self, places):
+        """Yields (channel, time, chunk number, offset) of every message, from the indexes. ValueError: they do not match the file."""
+        self.chunks = []
+        for where, length, offsets in places:
+            if self._end(self.map, where, self.size, False) != where + length or self.map[where] != M_CHUNK:
+                raise ValueError('a chunk is not where the index says')
+            number = len(self.chunks)
+            self.chunks.append(Chunk(self.map, where, where + length))
+            rows = []
+            for at in offsets:
+                if not self._end(self.map, at, self.size, False) or self.map[at] != M_MESSAGE_INDEX:
+                    raise ValueError('a message index is not where the index says')
+                rows += self._index_rows(at)
+            rows.sort()
+            if not self._possible(rows, self.chunks[-1]):
+                raise ValueError('a message index is garbage')
+            for offset, ts, channel in rows:
+                yield channel, ts, number, offset
+
+    def described(self, number):
+        """Are the name and the type of this channel known?"""
+        channel = self.channels.get(number)
+        return bool(channel) and (not channel.schema or channel.schema in self.schemas)
+
+    def look_into(self, chunk):
+        """Reads only the descriptions of channels in a chunk."""
+        buf, base, end, _ = self._open(chunk)
+        for kind, pos, stop in self._records(buf, base, end, True, collections.Counter()):
+            if kind != M_MESSAGE:
+                self._note(buf, kind, pos, stop)
+
+    def _index_rows(self, pos):
+        channel, size = struct.unpack_from('<HI', self.map, pos + 9)
+        return [(offset, ts, channel) for ts, offset in struct.iter_unpack('<QQ', self.map[pos + 15:pos + 15 + size])]
+
+    @staticmethod
+    def _possible(rows, chunk):
+        return all(ts < LAST_TIME and offset < min(chunk.raw, 1 << 62) for offset, ts, _ in rows)
+
+    # The way without it
+
+    def scan(self, careful, lost, progress=None):
+        """Yields the same as indexed(), reading the file from its start. lost: a counter for everything that makes no sense.
+
+        careful=True looks at every record. Otherwise the message index behind a chunk is trusted.
+        """
+        self.chunks, self.others = [], []
+        self._forget()
+        unsure = 0  # messages without a checksum of their own
+        end = self.size - 8 if self.map[-8:] == MCAP_MAGIC else self.size
+        for kind, pos, stop in self._records(self.map, 8 if self.begins else 0, end, False, lost):
+            if progress:
+                progress.update(pos >> 20)
+            if kind == M_CHUNK:
+                number = len(self.chunks)
+                chunk = Chunk(self.map, pos, stop, cut=self._end(self.map, pos, stop, False) != stop)
+                self.chunks.append(chunk)
+                index = self._index_behind(stop, end)
+                if careful or not index or not self._possible(index, chunk) or not all(self.described(channel) for _, _, channel in index):
+                    broken = lost['broken_chunks']
+                    rows = self._compare(chunk, self._rows_inside(chunk, lost), index, lost)  # the names of the topics are only in there
+                    lost['uncounted'] += bool(chunk.how) and not index and lost['broken_chunks'] > broken
+                else:
+                    rows = [(channel, ts, offset) for offset, ts, channel in index]
+                unsure += 0 if chunk.crc else len(rows)
+                for channel, ts, offset in rows:
+                    yield channel, ts, number, offset
+            elif kind == M_MESSAGE:
+                unsure += 1
+                ts = u64(self.map, pos + 15)
+                if ts < LAST_TIME:
+                    yield int.from_bytes(self.map[pos + 9:pos + 11], 'little'), ts, -1, pos
+                else:
+                    lost['damaged_rows'] += 1
+                    lost['missing'] += 1
+            elif kind == M_DATA_END:
+                self.finished = True
+                crc = int.from_bytes(self.map[pos + 9:pos + 13], 'little')
+                if careful and crc and unsure and not any(lost.values()) and self._checksum(0, pos) != crc:
+                    lost['doubtful'] += unsure
+            elif kind != M_MESSAGE_INDEX:
+                self._note(self.map, kind, pos, stop)
+
+    def _index_behind(self, pos, end):
+        """The indexes that follow a chunk: [(offset, time, channel)] in the order of the messages"""
+        rows = []
+        while self._end(self.map, pos, end, False) and self.map[pos] == M_MESSAGE_INDEX:
+            rows += self._index_rows(pos)
+            pos = self._end(self.map, pos, end, False)
+        return sorted(rows)
+
+    def _rows_inside(self, chunk, lost):
+        """The messages that can be found in a chunk: [(channel, time, offset)]"""
+        rows = []
+        buf, base, end, problem = self._open(chunk)
+        skipped = lost['skipped_bytes']
+        for kind, pos, stop in self._records(buf, base, end, True, lost):
+            if kind == M_MESSAGE:
+                rows.append((int.from_bytes(buf[pos + 9:pos + 11], 'little'), u64(buf, pos + 15), pos - base))
+            else:
+                self._note(buf, kind, pos, stop)
+        if problem or chunk.broken or skipped != lost['skipped_bytes']:
+            if chunk.how and problem and not chunk.broken:  # what was unpacked before the error showed may be wrong already
+                lost['doubtful'] += len(rows)
+            chunk.broken = True
+            lost['broken_chunks'] += 1
+        elif chunk.crc and zlib.crc32(buf[base:end]) != chunk.crc:
+            chunk.broken = True
+            lost['doubtful'] += len(rows)
+        return rows
+
+    @staticmethod
+    def _compare(chunk, rows, index, lost):
+        """Leaves out the messages that contradict what the chunk and its index say. Without checksums this may be the only trace of damage."""
+        times, listed = [ts for _, ts, _ in index], {offset: (channel, ts) for offset, ts, channel in index}
+        sure = bool(times) and (min(times), max(times)) == (chunk.start, chunk.end)  # two places in the file agree
+        limits = sure or sum(chunk.start <= ts <= chunk.end for _, ts, _ in rows) > len(rows) / 2
+        kept, doubtful = [], 0
+        for channel, ts, offset in rows:
+            said = listed.get(offset)
+            if ts < LAST_TIME and (chunk.start <= ts <= chunk.end or not limits) and not (sure and said and said != (channel, ts)):
+                kept.append((channel, ts, offset))
+                doubtful += bool(index) and said != (channel, ts)
+        lost['damaged_rows'] += len(rows) - len(kept)
+        lost['missing'] += max(len(rows), len(index)) - len(kept)
+        lost['doubtful'] += 0 if chunk.broken else doubtful
+        chunk.broken = chunk.broken or len(kept) < len(rows)
+        return kept
+
+    def _open(self, chunk):
+        """(buffer, start of the records in it, their end, None or what is wrong)"""
+        if not chunk.how:
+            return self.map, chunk.data, chunk.data + chunk.size, None if chunk.size == chunk.raw else 'its size is wrong'
+        if chunk.how not in UNPACKERS:
+            raise BagError('The messages are compressed with "%s", which this tool does not know.' % chunk.how)
+        data, problem = UNPACKERS[chunk.how].partly(self.map[chunk.data:chunk.data + chunk.size])
+        return data, 0, len(data), problem or (None if len(data) == chunk.raw else 'its size is wrong')
+
+    # Messages
+
+    def _place(self, number, offset):
+        """(buffer, start of the record, end of the record) of a message"""
+        if number < 0:
+            buf, at, end = self.map, offset, self.size
+        elif not self.chunks[number].how:
+            chunk = self.chunks[number]
+            if not chunk.checked and not chunk.broken:
+                if self._checksum(chunk.data, chunk.data + chunk.size) != chunk.crc:
+                    raise ValueError('its checksum is wrong')
+                chunk.checked = True
+            buf, at, end = self.map, chunk.data + offset, chunk.data + chunk.size
+        else:
+            key, chunk = (id(self), number), self.chunks[number]
+            if key not in self.unpacked:
+                data, _, _, problem = self._open(chunk)
+                if not chunk.broken and (problem or chunk.crc and zlib.crc32(data) != chunk.crc):
+                    raise ValueError(problem or 'its checksum is wrong')
+                self.unpacked[key] = data
+                while len(self.unpacked) > 1 and sum(map(len, self.unpacked.values())) > UNPACKED_BYTES:
+                    self.unpacked.popitem(last=False)
+            self.unpacked.move_to_end(key)
+            buf, at = self.unpacked[key], offset
+            end = len(buf)
+        stop = at + 9 + u64(buf, at + 1)
+        if at + 31 > end or buf[at] != M_MESSAGE or not at + 31 <= stop <= end:
+            raise ValueError('there is no message')
+        return buf, at, stop
+
+    def message(self, number, offset, ts):
+        """The data of a message. An error means that the file is damaged."""
+        buf, at, stop = self._place(number, offset)
+        if u64(buf, at + 15) != ts:
+            raise ValueError('this is another message')
+        return bytes(buf[at + 31:stop])
+
+    def record(self, number, offset):
+        buf, at, stop = self._place(number, offset)
+        return bytes(buf[at:stop])
+
+
+def not_ros(topics, where=''):
+    """Says which topics are missing because they are not ROS 2 data: [(name, encoding)]"""
+    return '%s%s %s not ROS 2 data and left out: %s' % (plural(len(topics), 'topic'), where and ' in ' + where, 'is' if len(topics) == 1 else 'are', ', '.join('%s (%s)' % t for t in topics))
+
+
+class McapFile(DbFile):
+    """One .mcap file. It looks like a .db3 file to the rest of the program: an index in a temporary database lists the
+    messages, and their data is read from the .mcap file when a query asks for it."""
+    storage = 'mcap'
+    reader = None
+    error = None  # what went wrong while a query read a message
+
+    def _load(self):
+        if self.reader:
+            self.reader.close()
+        reader = self.reader = McapReader(self.open_path, self.workspace.unpacked)
+        places = reader.summary() if reader.begins else None
+        count, wrong_index = reader.expected, False
+        if places is not None and count is not None and (not count or places and all(offsets for _, _, offsets in places)):
+            try:
+                if self._fill(reader.indexed(places)) == count:
+                    return self._look_over()
+            except (ValueError, struct.error):
+                wrong_index = True
+        lost = collections.Counter()
+        progress = Progress('Reading', reader.size >> 20, 'MB')
+        try:
+            found = self._fill(reader.scan(False, lost, progress))
+        finally:
+            progress.close()
+        if not reader.size:
+            self.damage = 'the file is empty'
+        elif not reader.begins:
+            self.damage = 'the start of the file is damaged'
+        elif not reader.finished and not reader.closed:
+            self.damage = 'the end of the file is missing'
+        elif not reader.closed or wrong_index:
+            self.damage = 'its index is damaged'
+        else:
+            self.damage = self._describe(lost) or ('messages are missing' if (reader.expected or 0) > found else '')
+        self._look_over()
+
+    @staticmethod
+    def _describe(lost):
+        return ('parts of it cannot be read' if any(lost[k] for k in ('skipped_bytes', 'cut_bytes', 'damaged_rows', 'broken_chunks', 'missing')) else
+                'its checksums or its index do not match the messages' if lost['doubtful'] else '')
+
+    def _connect(self):
+        """Makes an empty index with the tables of a .db3 file."""
+        super().close()
+        self.conn = sqlite3.connect('', isolation_level=None, check_same_thread=False)  # SQLite moves it to the disk if it gets large
+        for sql in (
+                'PRAGMA journal_mode=OFF', 'PRAGMA synchronous=OFF',
+                'CREATE TABLE topics(id INTEGER PRIMARY KEY,name TEXT,type TEXT,serialization_format TEXT,offered_qos_profiles TEXT,type_description_hash TEXT)',
+                'CREATE TABLE places(id INTEGER PRIMARY KEY,topic_id INTEGER,timestamp INTEGER,chunk INTEGER,offset INTEGER,channel INTEGER)',
+                'CREATE VIEW messages AS SELECT id,topic_id,timestamp,mcap_message(chunk,offset,timestamp) AS data FROM places WHERE topic_id>0'):
+            self.conn.execute(sql).fetchall()
+        self.conn.create_function('mcap_message', 3, self._message)
+
+    def _message(self, chunk, offset, ts):
+        try:
+            return self.reader.message(chunk, offset, ts)
+        except BaseException as e:
+            self.error = e
+            raise
+
+    @contextlib.contextmanager
+    def _reading(self):
+        """SQLite turns every error in _message() into one of its own. Here Ctrl-C and others become again what they were."""
+        self.error = None
+        try:
+            yield
+        except sqlite3.OperationalError as e:
+            error, self.error = self.error, None
+            if 'user-defined function' not in str(e) or isinstance(error, (ValueError, LookupError, ArithmeticError, struct.error)):
+                raise  # damage
+            raise error or KeyboardInterrupt from None  # no error: a signal came before _message() had begun
+
+    def samples(self, topic_id, limit=24):
+        with self._reading():
+            return super().samples(topic_id, limit)
+
+    def messages(self, topic_ids, start, end):
+        with self._reading():
+            yield from super().messages(topic_ids, start, end)
+
+    def close(self):
+        super().close()
+        if self.reader:
+            self.reader.close()
+
+    def _fill(self, rows, complete=False):
+        """Puts the messages into a new index. Returns their number. complete: every record in the file has been read for this."""
+        self._connect()
+        given = {}  # channel -> topic id
+
+        def numbered():
+            for n, (channel, ts, chunk, offset) in enumerate(rows, 1):
+                topic = given.get(channel)
+                if topic is None:
+                    topic = given[channel] = self._topic_id(channel)
+                yield n, topic, ts, chunk, offset, channel
+        self.conn.execute('BEGIN')
+        self.conn.executemany('INSERT INTO places VALUES(?,?,?,?,?,?)', numbered())
+        opened = set()
+        for channel in given if not complete else ():  # not every file repeats the descriptions of its channels at the end
+            if not self.reader.described(channel):
+                first = self.conn.execute('SELECT chunk FROM places WHERE channel=? ORDER BY id LIMIT 1', (channel,)).fetchone()[0]
+                for number in range(first, -1, -1):
+                    if number not in opened and not self.reader.described(channel):
+                        opened.add(number)
+                        self.reader.look_into(self.reader.chunks[number])
+        for channel, topic in given.items():  # some channels are only described after their first message
+            if self._topic_id(channel) != topic:
+                self.conn.execute('UPDATE places SET topic_id=? WHERE channel=?', (self._topic_id(channel), channel))
+        self.conn.execute('COMMIT')
+        return self._count()
+
+    def _count(self):
+        return self.conn.execute('SELECT count(*) FROM places').fetchone()[0]
+
+    def _type(self, channel):
+        schema = self.reader.schemas.get(channel.schema)
+        return schema[0] if schema and schema[0] else 'unknown_msgs/msg/Topic%d' % channel.schema
+
+    def _topic_id(self, number):
+        """Channels with the same name and type are one topic. Data that is not from ROS 2 gets a negative number, which hides it."""
+        channel = self.reader.channels.get(number)
+        if not channel:
+            return number + 1
+        if channel.encoding != 'cdr':
+            return -1 - number
+        same = (channel.name, self._type(channel))
+        return 1 + min(n for n, c in self.reader.channels.items() if c.encoding == 'cdr' and (c.name, self._type(c)) == same)
+
+    def _look_over(self):
+        """Reads everything but the messages from the index and the records."""
+        reader = self.reader
+        self.topics, self.definitions = {}, []
+        for number, c in sorted(reader.channels.items()):
+            if self._topic_id(number) == number + 1:
+                qos = c.metadata.get('offered_qos_profiles', '')
+                self.topics[number + 1] = (c.name, self._type(c), 'cdr', qos if sound_qos(qos) else '', c.metadata.get('topic_type_hash', ''))
+            if c.encoding == 'cdr' and c.schema in reader.schemas:
+                name, encoding, text, _ = reader.schemas[c.schema]
+                if isinstance(text, str):
+                    self.definitions.append((name, encoding, text, c.metadata.get('topic_type_hash', '')))
+        self.conn.execute('DELETE FROM topics')
+        self.conn.executemany('INSERT INTO topics VALUES(?,?,?,?,?,?)', [(i,) + t for i, t in self.topics.items()])
+        self._read_stats()
+        self.left_out = list(dict.fromkeys((c.name, c.encoding or 'no known format') for c in reader.channels.values() if c.encoding != 'cdr'))
+        self.left_out_counts = collections.Counter()
+        for number, count in self.conn.execute('SELECT channel,count(*) FROM places WHERE topic_id<0 GROUP BY channel'):
+            self.left_out_counts[reader.channels[number].name] += count
+        meta = read_metadata(reader.metadata)
+        self.metadata_text = reader.metadata
+        self.distro = meta.get('ros_distro') if isinstance(meta.get('ros_distro'), str) else ''
+        self.version = meta.get('version') if isinstance(meta.get('version'), int) else 0
+        self.schema = 4 if any('topic_type_hash' in c.metadata for c in reader.channels.values()) else 3
+        lost_names = [i for i in self.stats if i not in self.topics]
+        if lost_names and not self.damage:
+            self.damage = 'the name of %s is missing' % plural(len(lost_names), 'topic')
+        try:
+            with self._reading():
+                first = self.conn.execute('SELECT data FROM messages ORDER BY id LIMIT 1').fetchone()
+            self.packed_messages = bool(first) and first[0][:4] == ZSTD_MAGIC
+        except sqlite3.OperationalError:
+            self.damage = self.damage or 'some messages cannot be read'
+        for chunk in {c.how: c for c in reader.chunks if c.how}.values():
+            if chunk.how not in UNPACKERS:
+                reader._open(chunk)  # says that this compression is unknown
+            UNPACKERS[chunk.how].opener()  # says what to install
+        self.notes = [n for n in self.notes if n not in self.remarks]
+        attachments = sum(kind == M_ATTACHMENT for kind, _, _ in reader.others)
+        self.remarks = []
+        if self.left_out:
+            self.remarks.append(not_ros(self.left_out, self.path.name))
+        if attachments:
+            self.remarks.append('%s has %s. This tool does not export attachments.' % (self.path.name, plural(attachments, 'attachment')))
+        self.notes += self.remarks
+
+    @property
+    def unsaved(self):
+        return any(n not in self.remarks for n in self.notes)
+
+    def verify(self):
+        lost = collections.Counter()
+        second = McapReader(self.open_path)  # so that messages can still be read as before if everything is fine
+        progress = Progress('Checking', second.size >> 20, 'MB')
+        try:
+            rows = second.scan(True, lost, progress)
+            known = self.conn.execute('SELECT channel,timestamp,chunk,offset FROM places ORDER BY id')
+            same = all(a == b for a, b in itertools.zip_longest(rows, known))
+            self.damage = self._describe(lost) or ('' if same else 'its index does not match the messages')
+        finally:
+            progress.close()
+            second.close()
+        return not self.damage
+
+    def repair(self, workspace):
+        """Lists the messages that can be saved. This needs no copy of the file."""
+        reader, lost = self.reader, collections.Counter()
+        progress = Progress('Recovering', reader.size >> 20, 'MB')
+        try:
+            self._fill(reader.scan(True, lost, progress), complete=True)
+        finally:
+            progress.close()
+        odd = list(odd_times(self.conn.execute('SELECT id,timestamp FROM places ORDER BY id')))
+        for i in odd:
+            chunk = self.conn.execute('SELECT chunk FROM places WHERE id=?', (i,)).fetchone()[0]
+            if chunk >= 0:
+                reader.chunks[chunk].broken = True
+        self.conn.executemany('DELETE FROM places WHERE id=?', [(i,) for i in odd])
+        count = self._count()
+        expected = reader.expected if reader.expected is not None else read_metadata(reader.metadata).get('message_count')
+        missing = max(0, expected - count) if isinstance(expected, int) and expected else lost['missing'] + len(odd)
+        others = self.conn.execute('SELECT count(*) FROM places WHERE topic_id<0').fetchone()[0]
+        self.salvaged = {'messages': count - others, 'others': others, 'missing': missing, 'cut_bytes': 0, 'damaged_rows': lost['damaged_rows'] + len(odd),
+                         'broken_chunks': lost['broken_chunks'], 'uncounted': 0 if missing or expected else lost['uncounted'],
+                         'skipped_bytes': lost['skipped_bytes'], 'doubtful': lost['doubtful'],
+                         'unfinished': not reader.finished, 'metadata_text': reader.metadata}
+        self.damage = self.damage or 'some messages could not be read'
+        self._look_over()
+
+    def write_clean(self, target, bag):
+        if self.salvaged:
+            info = make_metadata(bag.only(self), [re.sub(r'\.zstd?$', '', self.path.name)])
+            write_mcap(target, self, '\n'.join(dump_yaml(info)) + '\n')
+        else:
+            shutil.copyfile(self.open_path, target)
+
+
+def mcap_record(kind, content):
+    return struct.pack('<BQ', kind, len(content)) + content
+
+
+def packed_text(text):
+    raw = text if isinstance(text, bytes) else text.encode('utf-8')
+    return struct.pack('<I', len(raw)) + raw
+
+
+def packed_pairs(pairs):
+    return packed_text(b''.join(packed_text(k) + packed_text(v) for k, v in pairs.items()))
+
+
+def write_mcap(path, file, metadata):
+    """Writes the messages that the index of an McapFile lists, with new indexes. Sound chunks are copied as they are."""
+    reader = file.reader
+    schemas, channels = {n: s[3] for n, s in reader.schemas.items()}, {n: c.raw for n, c in reader.channels.items()}
+
+    def add_schema(number, type_name):
+        schemas[number] = mcap_record(M_SCHEMA, struct.pack('<H', number) + packed_text(type_name) + packed_text('ros2msg') + packed_text(''))
+
+    def free():
+        return next(n for n in range(1, 65536) if n not in schemas)
+    without = [n for n, c in reader.channels.items() if not c.schema and c.encoding == 'cdr']
+    for c in reader.channels.values():
+        if c.schema and c.schema not in schemas:
+            add_schema(c.schema, file._type(c))
+    for n in without:  # ROS 2 needs a type for every topic
+        number = free()
+        add_schema(number, file._type(reader.channels[n]))
+        channels[n] = channels[n][:11] + struct.pack('<H', number) + channels[n][13:]
+    for topic, (name, type_name, encoding, qos, type_hash) in file.topics.items():
+        if topic - 1 not in channels:  # its name was found somewhere else
+            number = free()
+            add_schema(number, type_name)
+            channels[topic - 1] = mcap_record(M_CHANNEL, struct.pack('<HH', topic - 1, number) + packed_text(name) + packed_text(encoding)
+                                              + packed_pairs({'offered_qos_profiles': qos, 'topic_type_hash': type_hash}))
+    with open(path, 'wb') as out:
+        indexes, counts, times = [], collections.Counter(), []
+        waiting, entries = bytearray(), {}
+
+        def add_chunk(record, start, end, size, raw, how, places):
+            """places: {channel: [(time, offset)]}"""
+            at, offsets = out.tell(), {}
+            out.write(record)
+            behind = out.tell()
+            for channel, found in sorted(places.items()):
+                offsets[channel] = out.tell()
+                out.write(mcap_record(M_MESSAGE_INDEX, struct.pack('<H', channel) + packed_text(b''.join(struct.pack('<QQ', *p) for p in found))))
+                counts[channel] += len(found)
+            times.extend((start, end))
+            indexes.append(mcap_record(M_CHUNK_INDEX, struct.pack('<QQQQ', start, end, at, len(record)) + packed_text(
+                b''.join(struct.pack('<HQ', *o) for o in offsets.items())) + struct.pack('<Q', out.tell() - behind) + packed_text(how) + struct.pack('<QQ', size, raw)))
+
+        def flush():
+            if waiting:
+                own = [ts for found in entries.values() for ts, _ in found]
+                add_chunk(mcap_record(M_CHUNK, struct.pack('<QQQI', min(own), max(own), len(waiting), 0) + packed_text('') + struct.pack('<Q', len(waiting)) + waiting),
+                          min(own), max(own), len(waiting), len(waiting), '', entries)
+                waiting.clear()
+                entries.clear()
+        out.write(MCAP_MAGIC + mcap_record(M_HEADER, packed_text('ros2') + packed_text('ros2bag2csv ' + __version__)))
+        descriptions = [r for _, r in sorted(schemas.items())], [r for _, r in sorted(channels.items())]
+        out.write(b''.join(descriptions[0] + descriptions[1]))
+        progress = Progress('Writing', file.salvaged['messages'] + file.salvaged['others'])
+        rows = file.conn.execute('SELECT chunk,offset,timestamp,channel FROM places ORDER BY id')
+        for number, group in itertools.groupby(rows, key=lambda r: r[0]):
+            chunk = reader.chunks[number] if number >= 0 else None
+            if chunk and not chunk.broken and not without:  # the chunks hold the descriptions of the channels too
+                places = {}
+                for _, offset, ts, channel in group:
+                    places.setdefault(channel, []).append((ts, offset))
+                own = [ts for found in places.values() for ts, _ in found]
+                if (min(own), max(own)) == (chunk.start, chunk.end):
+                    flush()
+                    add_chunk(reader.map[chunk.pos:chunk.stop], chunk.start, chunk.end, chunk.size, chunk.raw, chunk.how, places)
+                    progress.update(sum(counts.values()))
+                    continue
+                group = sorted((number, offset, ts, channel) for channel, found in places.items() for ts, offset in found)
+            for _, offset, ts, channel in group:
+                entries.setdefault(channel, []).append((ts, len(waiting)))
+                waiting += reader.record(number, offset)
+                if len(waiting) >= 768 * 1024:  # as rosbag2 does it
+                    flush()
+                    progress.update(sum(counts.values()))
+        flush()
+        progress.close()
+        notes, attachments = [], []
+        for kind, pos, stop in reader.others:
+            at = struct.pack('<QQ', out.tell(), stop - pos)
+            out.write(reader.map[pos:stop])
+            if kind == M_METADATA:
+                notes.append(mcap_record(M_METADATA_INDEX, at + packed_text(reader._parse(reader.map, kind, pos, stop)[0])))
+            else:
+                logged, created, size, name, media = reader._parse(reader.map, kind, pos, stop)
+                attachments.append(mcap_record(M_ATTACHMENT_INDEX, at + struct.pack('<QQQ', logged, created, size) + packed_text(name) + packed_text(media)))
+        own = mcap_record(M_METADATA, packed_text('rosbag2') + packed_pairs({'serialized_metadata': metadata}))
+        notes.append(mcap_record(M_METADATA_INDEX, struct.pack('<QQ', out.tell(), len(own)) + packed_text('rosbag2')))
+        out.write(own + mcap_record(M_DATA_END, bytes(4)))
+        begin = out.tell()
+        statistics = mcap_record(M_STATISTICS, struct.pack('<QHIIIIQQ', sum(counts.values()), len(schemas), len(channels), len(attachments), len(notes), len(indexes),
+                                                           min(times, default=0), max(times, default=0)) + packed_text(
+            b''.join(struct.pack('<HQ', *c) for c in sorted(counts.items()))))
+        summary, groups = bytearray(), []
+        for kind, group in ((M_SCHEMA, descriptions[0]), (M_CHANNEL, descriptions[1]), (M_STATISTICS, [statistics]), (M_CHUNK_INDEX, indexes),
+                            (M_ATTACHMENT_INDEX, attachments), (M_METADATA_INDEX, notes)):
+            if group:
+                groups.append(mcap_record(M_SUMMARY_OFFSET, struct.pack('<BQQ', kind, begin + len(summary), sum(map(len, group)))))
+                summary += b''.join(group)
+        footer = struct.pack('<BQQQ', M_FOOTER, 20, begin, begin + len(summary))
+        summary += b''.join(groups) + footer
+        out.write(summary + struct.pack('<I', zlib.crc32(summary)) + MCAP_MAGIC)
+
+
+# ---------------------------------------------------------------------------------------------
+# Finding and reading a bag
+# ---------------------------------------------------------------------------------------------
+
+BAG_FILE = re.compile(r'\.(db3|mcap)(\.zstd?)?$')
+
+
+def recording_names(name):
+    """What the recording may be called that this file belongs to, with the number of the file in it:
+    run for run_0.db3 and, as ROS 2 Lyrical calls it, 0_run_<date>.mcap"""
+    stem = BAG_FILE.sub('', name)
+    found = [re.fullmatch(pattern, stem) for pattern in (r'(?P<name>.+)_(?P<number>\d+)', r'(?P<number>\d+)_(?P<name>.+)_\d{4}_\d\d_\d\d-\d\d_\d\d_\d\d')]
+    return dict([(stem, None)] + [(m.group('name'), int(m.group('number'))) for m in found if m])
+
+
+def one_recording(names, folder=''):
+    """Are these the files of one split recording? ROS 2 counts them from 0. If some were deleted, the folder still has the name of the recording."""
+    if len({BAG_FILE.search(n).group(1) for n in names}) != 1:
+        return False
+    found = [recording_names(n) for n in names]
+    for name in set(found[0]).intersection(*found[1:]):
+        numbers = [f[name] for f in found]
+        if None not in numbers and (sorted(numbers) == list(range(len(numbers))) or name == folder and len(set(numbers)) == len(numbers)):
+            return True
+    return False
+
+
+def unpacked(names):
+    """These names of files without the compressed ones that are there unpacked too."""
+    return [n for n in names if not (n.endswith(('.zstd', '.zst')) and n.rsplit('.', 1)[0] in names)]
+
+
 def bag_files(path):
-    """Finds the database files of a bag. Returns (bag folder or file, [files], metadata path or None)."""
+    """Finds the files of a bag. Returns (bag folder or file, [files], metadata path or None)."""
     path = Path(path).expanduser()
     if not path.exists():
         raise BagError('%s does not exist.' % path)
     if path.name == 'metadata.yaml':
         path = path.absolute().parent
     if path.is_file():
-        with open(path, 'rb') as f:
-            head = f.read(8)
-        if path.suffix == '.mcap' or head.startswith(b'\x89MCAP'):
-            raise BagError('%s is an MCAP bag. This tool reads .db3 (SQLite) bags only.' % path.name)
         meta = path.parent / 'metadata.yaml'
         if meta.exists():
             listed = read_metadata(meta.read_text('utf-8', 'replace')).get('relative_file_paths') or []
             if [Path(str(p)).name for p in listed] != [path.name]:
                 meta = None  # it describes other files too
         return path, [path], meta if meta and meta.exists() else None
-    found = {p.name: p for p in path.iterdir() if p.is_file() and re.search(r'\.db3(\.zstd?)?$', p.name)}
-    found = {n: p for n, p in found.items() if not (n.endswith(('.zstd', '.zst')) and n.rsplit('.', 1)[0] in found)}
+    found = {p.name: p for p in path.iterdir() if p.is_file() and BAG_FILE.search(p.name)}
+    found = {n: found[n] for n in unpacked(found)}
     if not found:
-        inside = sorted({p.parent for pattern in ('*/*.db3', '*/*.db3.zstd') for p in path.glob(pattern)})
+        inside = sorted({p.parent for p in path.glob('*/*') if BAG_FILE.search(p.name)})
         if inside:
             raise BagError('%s holds %s. Choose one of them, or export them all with "export --all":\n%s' % (path, plural(len(inside), 'bag'), '\n'.join('  %s' % p for p in inside)))
-        if list(path.glob('*.mcap')):
-            raise BagError('%s is an MCAP bag. This tool reads .db3 (SQLite) bags only.' % path)
-        raise BagError('No .db3 files in %s.' % path)
+        raise BagError('No .db3 files and no .mcap files in %s.' % path)
     meta = path / 'metadata.yaml'
+    kinds = {BAG_FILE.search(n).group(1) for n in found}
+    if len(kinds) > 1:  # such as a converted bag next to the original
+        listed = read_metadata(meta.read_text('utf-8', 'replace')).get('relative_file_paths') if meta.exists() else None
+        kinds = {m.group(1) for m in (BAG_FILE.search(str(p)) for p in listed or []) if m}
+        if len(kinds) != 1:
+            raise BagError('%s holds .db3 and .mcap files, and there is no metadata.yaml that says which ones are the bag. Move those of one kind to another folder, or choose one file:\n%s' % (
+                path, '\n'.join('  %s' % p for p in sorted(found.values(), key=natural_key))))
+        found = {n: p for n, p in found.items() if BAG_FILE.search(n).group(1) in kinds}
     return path, sorted(found.values(), key=natural_key), meta if meta.exists() else None
+
+
+def open_file(path, workspace):
+    with open(path, 'rb') as f:
+        head = f.read(len(MCAP_MAGIC))
+    kind = BAG_FILE.search(path.name)
+    return (McapFile if head == MCAP_MAGIC or kind and kind.group(1) == 'mcap' else DbFile)(path, workspace)
 
 
 class Bag:
@@ -1431,19 +2295,36 @@ class Bag:
         self.workspace = workspace or Workspace()
         self.root, paths, self.metadata_path = bag_files(path)
         name = self.root.resolve().name
-        self.name = re.sub(r'\.db3(\.zstd?)?$', '', name) if self.root.is_file() else name
+        self.name = BAG_FILE.sub('', name) if self.root.is_file() else name
         self.metadata = read_metadata(self.metadata_path.read_text('utf-8', 'replace')) if self.metadata_path else {}
         listed = [Path(str(p)).name for p in self.metadata.get('relative_file_paths') or []]
         paths.sort(key=lambda p: listed.index(p.name) if p.name in listed else len(listed))
         self.absent = [n for n in listed if n not in {p.name for p in paths}]
         stats = [p.stat() for p in paths]  # before reading: what is added later is not part of an export
         self.origin = {'bag': os.path.abspath(str(self.root)), 'bag_bytes': sum(s.st_size for s in stats), 'bag_changed': max((s.st_mtime for s in stats), default=0)}
-        self.files = [DbFile(p, self.workspace) for p in paths]
-        self._merge()
+        self.files = []
+        try:
+            for p in paths:
+                self.files.append(open_file(p, self.workspace))
+            self._merge()
+            if self.left_out and not any(f.topics or f.stats for f in self.files):
+                raise BagError('%s holds no ROS 2 messages. Its topics are stored as %s.' % (self.name if len(self.files) > 1 else self.files[0].path.name,
+                                                                                             ', '.join(sorted({e for _, e in self.left_out}))))
+        except BaseException:  # nobody else can close it
+            self.close()
+            raise
 
     @property
     def damaged(self):
         return [f for f in self.files if f.damage and not f.salvaged]
+
+    def missing_files(self):
+        """Files of the recording that are gone. One that was only renamed or unpacked is not."""
+        there = {re.sub(r'\.zstd?$', '', f.path.name) for f in self.files}
+        others = sum(sum(f.left_out_counts.values()) for f in self.files)
+        if self.metadata.get('message_count') in (self.count, self.count + others):
+            return []
+        return [n for n in self.absent if re.sub(r'\.zstd?$', '', n) not in there]
 
     def repair(self, files=None):
         """Continues with repaired copies of the damaged files."""
@@ -1452,6 +2333,13 @@ class Bag:
         self._merge()
         self._name_lost_topics()
         self._merge()
+
+    def only(self, file):
+        """The same bag as if this were its only file."""
+        part = copy.copy(self)
+        part.files = [file]
+        part._merge()
+        return part
 
     def _name_lost_topics(self):
         library = Library(bag_types=self.definitions())
@@ -1493,6 +2381,11 @@ class Bag:
         return sum(f.path.stat().st_size for f in self.files)
 
     @property
+    def left_out(self):
+        """Topics that are not ROS 2 data: [(name, encoding)]"""
+        return list(dict.fromkeys(t for f in self.files for t in f.left_out))
+
+    @property
     def distro(self):
         return next((f.distro for f in self.files if f.distro), '') or self.metadata.get('ros_distro') or ''
 
@@ -1500,8 +2393,24 @@ class Bag:
         types = {}
         for f in self.files:
             for name, encoding, text, _ in f.definitions:
-                types.update(parse_definition(text, name, encoding))
+                if encoding or text:  # rosbag2 leaves both empty if it did not know the type itself
+                    types.update(parse_definition(text, name, encoding))
         return types
+
+    def conflicts(self, topics=None):
+        """Types with several different definitions in this bag, such as after joining recordings of two versions of a program."""
+        used = {t.type for t in (self.topics.values() if topics is None else topics) if t.count}
+        texts = {}
+        for f in self.files:
+            for name, encoding, text, _ in f.definitions:
+                if text and name in used:
+                    texts.setdefault((name, encoding), set()).add(text)
+        found = []
+        for (name, encoding), different in texts.items():
+            layouts = [parse_definition(text, name, encoding) for text in different] if len(different) > 1 else []
+            if any(layout != layouts[0] for layout in layouts):
+                found.append(name)
+        return ['There are different definitions of %s in this bag. All its messages are read with the same one, so some values may be wrong.' % n for n in sorted(set(found))]
 
     def samples(self, topic, limit=24):
         out = []
@@ -1892,18 +2801,20 @@ def identify_type(samples, library):
 # ---------------------------------------------------------------------------------------------
 
 def make_metadata(bag, file_names=None):
-    """The content of metadata.yaml as a dict, computed from the database files."""
+    """The content of metadata.yaml as a dict, computed from the files of the bag."""
     schema = max(f.schema for f in bag.files)
     named_qos = any(re.search(r'history:\s*[a-z]', t.qos) for t in bag.topics.values())
     # Version 4 is the oldest one written: before it, file paths started with the name of the bag folder
     version = 9 if named_qos else 8 if schema >= 4 else 5 if schema == 3 else 4
+    if any(f.version for f in bag.files):
+        version = min(9, max([5] + [f.version for f in bag.files]))
     names = file_names or [f.path.name for f in bag.files]
     compressed = [f.compressed for f in bag.files]
 
     def qos(t):
         return (MiniYaml(t.qos).parse() or []) if version >= 9 else t.qos
     info = {
-        'version': version, 'storage_identifier': 'sqlite3',
+        'version': version, 'storage_identifier': bag.files[0].storage,
         'duration': {'nanoseconds': bag.end - bag.start}, 'starting_time': {'nanoseconds_since_epoch': bag.start},
         'message_count': bag.count, 'topics_with_message_count': []}
     for t in bag.topics.values():
@@ -1946,8 +2857,10 @@ def metadata_problems(bag):
     problems = ['%s is listed in metadata.yaml but is not in the folder.' % n for n in bag.absent]
     listed = {t[0]: t[5] for t in metadata_topics(bag.metadata)}
     real = {t.name: t.count for t in bag.topics.values()}
-    if not bag.absent and (bag.metadata.get('message_count') != bag.count or
-                           {n: c for n, c in listed.items() if c} != {n: c for n, c in real.items() if c}):
+    others = sum((collections.Counter(f.left_out_counts) for f in bag.files), collections.Counter())
+    counts = [(bag.count, real)] + ([(bag.count + sum(others.values()), dict(others, **real))] if others else [])  # with or without what is not ROS 2 data
+    if not bag.absent and not any(bag.metadata.get('message_count') == count and {n: c for n, c in listed.items() if c} == {n: c for n, c in topics.items() if c}
+                                  for count, topics in counts):
         problems.append('metadata.yaml does not agree with the data: it lists %s messages, the bag has %s.' % (
             bag.metadata.get('message_count'), format(bag.count, ',')))
     return problems
@@ -1969,27 +2882,18 @@ def write_metadata(bag, target):
 
 
 def recover_bag(bag, out_dir):
-    """Writes a clean copy of the bag: repaired .db3 files, metadata.yaml and a report. Returns the report."""
+    """Writes a clean copy of the bag: repaired files, metadata.yaml and a report. Returns the report."""
     bag.repair()
     if not bag.count:
-        raise BagError('There is nothing left to recover in %s.' % bag.root)
+        raise BagError(nothing_left(bag))
     out_dir.mkdir(parents=True, exist_ok=True)
     names = []
     for f in bag.files:
         name = re.sub(r'\.zstd?$', '', f.path.name)
-        f.close()
         part = out_dir / (name + '.part')
-        shutil.copyfile(f.open_path, part)
-        for ending in ('-wal', '-journal'):
-            side = Path(str(f.open_path) + ending)
-            if side.exists() and side.stat().st_size and not f.salvaged:
-                shutil.copyfile(side, str(part) + ending)
-        db = sqlite3.connect(str(part), isolation_level=None)
-        db.execute('PRAGMA journal_mode=DELETE').fetchone()
-        db.close()
+        f.write_clean(part, bag)
         os.replace(part, out_dir / name)
         names.append(name)
-        f._connect()
     (out_dir / 'metadata.yaml').write_text(metadata_text(make_metadata(bag, names)), 'utf-8')
     report = {'tool': 'ros2bag2csv ' + __version__, 'bag': str(bag.root), 'messages': bag.count,
               'files': [dict({k: v for k, v in (f.salvaged or {}).items() if k != 'metadata_text'}, file=f.path.name, damage=f.damage or '',
@@ -2614,9 +3518,11 @@ def guess_type(type_name, pool, seconds=12.0):
     pool = [(ts, d) for ts, d in pool if len(d) > 4 and d[0] == 0 and d[1] in (0, 1)]
     if not pool:
         return None
-    parts = type_name.split('/')
-    if len(parts) != 3:
-        type_name = '%s/msg/%s' % (parts[0] if len(parts) > 1 else 'unknown_msgs', re.sub(r'\W', '_', parts[-1]) or 'Unknown')
+    parts = [re.sub(r'\W', '_', p)[:80] for p in type_name.split('/')]  # the draft is stored under this name, and in a damaged bag it can be anything
+    if len(parts) == 3 and all(parts):
+        type_name = '/'.join(parts)
+    else:
+        type_name = '%s/msg/%s' % (parts[0] if len(parts) > 1 and parts[0] else 'unknown_msgs', parts[-1] or 'Unknown')
     deadline = time.monotonic() + seconds
     chosen = pick_samples(pool, 12)
     data = [d for _, d in pool]
@@ -2711,6 +3617,9 @@ class Resolved:
         return self.layout.decode(data, wchar=self.wchar)
 
 
+NO_DEFINITION = 'no definition of '
+
+
 def resolve(bag, topic, library, guess=True):
     """Picks the first known layout that matches the recorded bytes, or guesses one."""
     timed = bag.samples(topic)
@@ -2727,7 +3636,7 @@ def resolve(bag, topic, library, guess=True):
     if best:
         note = 'the known definition of %s (%s) does not match the recorded data' % (topic.type, best.source)
     else:
-        note = 'no definition of %s' % (library.missing(topic.type) or topic.type)
+        note = NO_DEFINITION + (library.missing(topic.type) or topic.type)
     if guess and topic.format == 'cdr' or guess and samples and samples[0][:1] == b'\0':
         if topic.key not in library.guesses:
             library.guesses[topic.key] = guess_type(topic.type, bag.samples(topic, 200))
@@ -2876,7 +3785,7 @@ class BinaryWriter:
     def __init__(self, mode, out_dir, folder, topic):
         self.mode, self.out_dir, self.folder, self.topic = mode, out_dir, folder, topic
         self.message = None   # (index, time, function that gives the whole message as a dict)
-        self.files = 0
+        self.names = set()    # of the files
         self.part = 0
 
     def begin(self, index, ts, as_dict):
@@ -2895,7 +3804,7 @@ class BinaryWriter:
         folder = self.out_dir / self.folder
         folder.mkdir(exist_ok=True)
         (folder / name).write_bytes(content)
-        self.files += 1
+        self.names.add(name)
         return '%s/%s' % (self.folder, name)
 
     def convert(self, path, data):
@@ -2980,10 +3889,12 @@ class Options:
     """What to export and how. The defaults are the defaults of the command line."""
 
     def __init__(self, out_dir, topics=None, formats=('csv',), start=None, end=None, binary='files', array_columns=32, force=False,
-                 library=None, guess=True, settings=None):
+                 library=None, guess=True, settings=None, left_out=None, replaces=None):
         self.out_dir, self.topics, self.formats, self.start, self.end = Path(out_dir), topics, formats, start, end
         self.binary, self.array_columns, self.force, self.library, self.guess = binary, array_columns, force, library, guess
         self.settings = settings  # what the user asked for, see Choices.record(). It is written into the report
+        self.left_out = left_out  # topics that are missing because they are not ROS 2 data. None: all of them, if all topics are exported
+        self.replaces = replaces  # what read_report() says about the earlier export in this folder that this one takes the place of
 
 
 class Choices:
@@ -3002,9 +3913,10 @@ class Choices:
                 'start': self.start, 'end': self.end, 'binary': self.binary, 'array_columns': self.array_columns, 'guess': self.guess,
                 'definitions': {path: self.digests[path] for path in self.msgs}}
 
-    def options(self, bag, out, force=False, missing=None):
+    def options(self, bag, out, force=False, missing=None, replaces=None):
         return Options(out, select_topics(bag, self.topics, self.exclude, missing), self.formats, parse_time(self.start, bag), parse_time(self.end, bag),
-                       self.binary, self.array_columns, force, Library(self.msgs, bag.definitions()), self.guess, self.record())
+                       self.binary, self.array_columns, force, Library(self.msgs, bag.definitions()), self.guess, self.record(),
+                       missed_topics(bag, self.topics, self.exclude), replaces)
 
 
 def same_settings(one, other, but=()):
@@ -3045,20 +3957,35 @@ def file_stems(topics):
     return stems
 
 
+def matches(name, pattern):
+    """Is this the topic with this name, or one of those that a pattern such as /camera/* means?"""
+    return name in (pattern, '/' + pattern) or fnmatch.fnmatchcase(name, pattern)
+
+
 def select_topics(bag, include, exclude=(), missing=None):
     """Topics whose name matches a name or a pattern such as /camera/*. Patterns without a topic are an error, or go into the list missing."""
     topics = list(bag.topics.values())
     if include:
         chosen = []
         for pattern in include:
-            hits = [t for t in topics if t.name == pattern or t.name == '/' + pattern or fnmatch.fnmatchcase(t.name, pattern)]
-            if not hits and missing is not None:
+            hits = [t for t in topics if matches(t.name, pattern)]
+            other = [t for t in bag.left_out if matches(t[0], pattern)]
+            if not hits and other:
+                if missing is None:
+                    raise BagError('%s is not ROS 2 data (it is stored as %s), so it cannot be exported.' % other[0])
+            elif not hits and missing is not None:
                 missing.append(pattern)
             elif not hits:
                 raise BagError('No topic matches "%s". The bag has:\n%s' % (pattern, '\n'.join('  ' + t.name for t in topics)))
             chosen += hits
         topics = [t for t in topics if t in chosen]
     return [t for t in topics if not any(fnmatch.fnmatchcase(t.name, p) for p in exclude or ())]
+
+
+def missed_topics(bag, include, exclude=()):
+    """The topics that select_topics() would have chosen if they were ROS 2 data."""
+    return [t for t in bag.left_out if (not include or any(matches(t[0], p) for p in include))
+            and not any(fnmatch.fnmatchcase(t[0], p) for p in exclude or ())]
 
 
 def check_out_dir(options):
@@ -3069,26 +3996,59 @@ def check_out_dir(options):
         raise BagError('%s already has files in it. Choose another folder, or add --force to replace files of the same name.' % out)
 
 
+@contextlib.contextmanager
+def claimed(out):
+    """Makes a folder and keeps other exports out of it for as long as this one runs. If the program ends in between, the system ends the claim."""
+    new, held = not out.exists(), None
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        if fcntl:
+            try:
+                held = os.open(str(out), os.O_RDONLY)
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BagError('Another export is writing to %s. Wait until it is finished, or choose another folder.' % out) from None
+            except OSError:  # not every disk can do this
+                pass
+        yield
+    finally:
+        if held is not None:
+            os.close(held)
+        if new:
+            with contextlib.suppress(OSError):  # only works if nothing was written
+                out.rmdir()
+
+
 def export(bag, options):
     """Exports a bag, repairing copies of damaged files on the way. Returns the report as a dict."""
     check_out_dir(options)
     if bag.damaged:
         repair_for_reading(bag)
-    try:
-        return export_once(bag, options)
-    except sqlite3.DatabaseError:  # damage that only shows when a message is read
-        repair_for_reading(bag, [f for f in bag.files if not f.salvaged and not f.verify()])
-        return export_once(bag, options)
+    with claimed(options.out_dir):
+        check_out_dir(options)  # another export may have been faster
+        if options.replaces is not None and read_report(options.out_dir) != options.replaces:
+            raise BagError('Another export was written to %s in the meantime.' % options.out_dir)
+        try:
+            return export_once(bag, options)
+        except sqlite3.DatabaseError:  # damage that only shows when a message is read
+            repair_for_reading(bag, [f for f in bag.files if not f.salvaged and not f.verify()])
+            return export_once(bag, options)
 
 
 def repair_for_reading(bag, files=None):
     for f in bag.damaged if files is None else files:
-        warn('%s is damaged (%s). Working with a repaired temporary copy.' % (f.path.name, f.damage))
+        warn('%s is damaged (%s). Working with %s.' % (f.path.name, f.damage, 'a repaired temporary copy' if f.storage == 'sqlite3' else 'what can be saved'))
     bag.repair(files)
     if not bag.count:
-        raise BagError('There is nothing left to recover in %s.' % bag.root)
+        raise BagError(nothing_left(bag))
     for line in repair_summary(bag):
         warn(line)
+
+
+def nothing_left(bag):
+    if all((f.salvaged or {}).get('unfinished') and not f.salvaged['skipped_bytes'] for f in bag.files):
+        return 'The recorder stopped before it had saved a message, so there is nothing to recover in %s.' % bag.root
+    return 'There is nothing left to recover in %s.' % bag.root
 
 
 def repair_summary(bag):
@@ -3098,17 +4058,26 @@ def repair_summary(bag):
         if not f.salvaged:
             continue
         s = f.salvaged
-        lines.append('%s: recovered %s.' % (f.path.name, plural(s['messages'], 'message')))
+        lines.append('%s: recovered %s%s.' % (f.path.name, plural(s['messages'], 'message'),
+                                              ', and %s that are not ROS 2 data' % format(s['others'], ',') if s.get('others') else ''))
         if s['missing']:
             lines.append('%s: %s could not be recovered.' % (f.path.name, plural(s['missing'], 'message')))
         if s['cut_bytes']:
             lines.append('%s: the end of the file is missing (%s), with the messages that were stored there.' % (f.path.name, human_size(s['cut_bytes'])))
+        elif s.get('unfinished'):
+            lines.append('%s: the recorder did not finish the file. How many messages are lost at its end is not known.' % f.path.name)
+        if s.get('skipped_bytes') and not s['missing']:
+            lines.append('%s: %s in the file made no sense and were left out.' % (f.path.name, human_size(s['skipped_bytes'])))
+        if s.get('uncounted') and not s.get('unfinished'):
+            lines.append('%s: %s could not be read to the end. How many messages were lost there is not known.' % (f.path.name, plural(s['uncounted'], 'block')))
+        if s.get('doubtful'):
+            lines.append('%s: values in %s may be wrong, because that part of the file is damaged.' % (f.path.name, plural(s['doubtful'], 'message')))
         for t in f.renamed:
             similar = t.get('other_possible_types')
             lines.append('The name of a topic was lost. It is now %s (%s%s).' % (t['topic'], t['type'], ', from the metadata' if 'from' in t else
                          ', recognized from the data' + (', or ' + ', '.join(similar[:3]) if similar else '')))
     expected = bag.metadata.get('message_count')
-    if lines and isinstance(expected, int) and expected > bag.count:
+    if lines and isinstance(expected, int) and expected > bag.count + sum(sum(f.left_out_counts.values()) for f in bag.files):
         lines.append('metadata.yaml lists %s, so %s of them are back.' % (plural(expected, 'message'), format(bag.count, ',')))
     return lines
 
@@ -3127,16 +4096,17 @@ def export_once(bag, options):
         progress.update(n)
         resolved[t.key] = resolve(bag, t, library, options.guess)
     progress.close()
-    options.out_dir.mkdir(parents=True, exist_ok=True)
     out = options.out_dir
     unfinished = out / (REPORT + '.part')
-    write_whole(unfinished, json.dumps(dict(bag.origin, state='This export is not finished.'), indent=2, ensure_ascii=False) + '\n')
+    stems = file_stems(topics)
+    earlier = tables_of(options.replaces[0]) if options.replaces else set()
+    planned = {'%s.%s' % (stems[t.key], f) for t in filled for f in options.formats} | {REJECTED}
+    write_whole(unfinished, json.dumps(dict(bag.origin, state='This export is not finished.', files=sorted(earlier | planned)), indent=2, ensure_ascii=False) + '\n')
     with contextlib.suppress(FileNotFoundError):  # a report means that the export is complete, so an old one must not stay while files are replaced
         (out / REPORT).unlink()
-    stems = file_stems(topics)
     rejected = Rejected(out)
     writers = []
-    results = {}
+    results, pictures = {}, {}
     try:
         for k in range(0, len(filled), BATCH):
             batch = filled[k:k + BATCH]
@@ -3159,7 +4129,7 @@ def export_once(bag, options):
             progress.close()
             for key, w in writers.items():
                 w.finish()
-                results[key] = (w.rows, w.binary.files)
+                results[key], pictures[stems[key]] = (w.rows, len(w.binary.names)), w.binary.names
             writers = {}
     finally:
         for w in writers.values() if writers else ():
@@ -3181,16 +4151,51 @@ def export_once(bag, options):
             'topic': t.name, 'type': t.type, 'messages': t.count, 'exported': rows, 'undecoded': rejected.counts.get(t.key, 0),
             'files': ['%s.%s' % (stems[t.key], f) for f in options.formats] if t.key in results else [], 'binary_files': files,
             'layout_source': 'no messages' if r is None else r.source if r.layout else 'raw bytes', 'note': r.note if r else ''})
+    left_out = options.left_out if options.left_out is not None else [] if options.topics else bag.left_out
+    if left_out:
+        report['left_out'] = [{'topic': name, 'encoding': encoding} for name, encoding in left_out]
+    for name, found in (('conflicts', bag.conflicts(filled)), ('missing_files', bag.missing_files())):
+        if found:
+            report[name] = found
+    remove_earlier(out, earlier, report, pictures)
     write_whole(out / REPORT, json.dumps(report, indent=2, ensure_ascii=False) + '\n')
     unfinished.unlink()
     return report
+
+
+REJECTED = 'undecoded_messages.csv'
+PICTURE = re.compile(r'\d{6,}_\d+(_\d+_\w*)?\.\w+')  # as BinaryWriter names them
+
+
+def tables_of(report):
+    """The tables that an export has written, from its report or from the note of one that was stopped. Reports can be edited, so only plain names count."""
+    if not report:
+        return set()
+    topics = [t for t in report.get('topics') or () if isinstance(t, dict)]
+    names = [f for source in [report] + topics for f in source.get('files') or ()] + [REJECTED for t in topics if t.get('undecoded')]
+    return {n for n in names if isinstance(n, str) and n.endswith(('.csv', '.jsonl')) and not re.search(r'[/\\\0]', n)}
+
+
+def remove_earlier(out, tables, report, pictures):
+    """Removes what is left of an export that was replaced: tables and pictures that the new one does not have. Everything else in the folder stays."""
+    for name in tables - tables_of(report):
+        for path in (out / name, out / (name + '.part')):
+            with contextlib.suppress(OSError):
+                path.unlink()
+    for stem in {name.rsplit('.', 1)[0] for name in tables}:
+        folder = out / stem
+        with contextlib.suppress(OSError):  # most topics have no such folder
+            for name in os.listdir(str(folder)):
+                if PICTURE.fullmatch(name) and name not in pictures.get(stem, ()):
+                    (folder / name).unlink()
+            folder.rmdir()
 
 
 class Rejected:
     """undecoded_messages.csv: messages that do not match their type, kept as raw bytes."""
 
     def __init__(self, out_dir):
-        self.path = out_dir / 'undecoded_messages.csv'
+        self.path = out_dir / REJECTED
         self.file = None
         self.counts = collections.Counter()
 
@@ -3232,7 +4237,20 @@ def shortcomings(report):
     lines += ['%s could not be decoded. The raw bytes are in undecoded_messages.csv.' % plural(lost, 'message')] if lost else []
     lines += ['Only the first part of each message could be explained: %s' % ', '.join(partly)] if partly else []
     lines += ['Raw bytes only, because no layout was found: %s' % ', '.join(raw)] if raw else []
-    return lines
+    lines += [not_ros([(t['topic'], t['encoding']) for t in report['left_out']])] if report.get('left_out') else []
+    return lines + flaws(report)
+
+
+def flaws(report):
+    """What was wrong with the recording before the export, as a list of texts. Damage is not part of it."""
+    gone = report.get('missing_files')
+    return (['%s of the recording %s missing: %s' % (plural(len(gone), 'file'), 'is' if len(gone) == 1 else 'are', ', '.join(gone))] if gone else []) + list(report.get('conflicts', ()))
+
+
+def guesses(report):
+    """What to check in an export that is complete, as a list of texts."""
+    guessed = [t['topic'] for t in report['topics'] if t['layout_source'] == 'guessed' and t['files']]
+    return ['The layout was worked out from the data, so check the values: %s' % ', '.join(guessed)] if guessed else []
 
 
 def show_report(report, out_dir):
@@ -3242,6 +4260,8 @@ def show_report(report, out_dir):
     lost = sum(t['undecoded'] for t in done)
     if lost:
         warn('%s could not be decoded. The raw bytes are in undecoded_messages.csv.' % plural(lost, 'message'))
+    for line in flaws(report):
+        warn(line)
     guessed = [t for t in done if t['layout_source'] in ('guessed', 'partly guessed')]
     if guessed:
         warn('%s without a usable definition. The layout was guessed from the data, so check these files:' % plural(len(guessed), 'topic'))
@@ -3261,23 +4281,23 @@ def show_report(report, out_dir):
 # ---------------------------------------------------------------------------------------------
 
 Found = collections.namedtuple('Found', 'path title size files changed')  # title: the path below the folder that was searched
-Search = collections.namedtuple('Search', 'root bags unsupported unreadable')  # the last two: titles of .mcap bags, and of folders
+Search = collections.namedtuple('Search', 'root bags unreadable empty')  # the last two: titles of folders. empty: with metadata, but without a recording
 
 
 def bag_name(path):
     """The name of a bag from its folder or its file."""
     path = Path(path)
-    return path.name if path.is_dir() else re.sub(r'\.db3(\.zstd?)?$', '', path.name)
+    return path.name if path.is_dir() else BAG_FILE.sub('', path.name)
 
 
 def is_bag_folder(folder, names):
-    """Are these .db3 files in a folder the parts of one bag? Otherwise each of them is a bag."""
+    """Are these files in a folder the parts of one bag? Otherwise each of them is a bag."""
     if (Path(folder) / 'metadata.yaml').is_file():
         return bool(names)
+    names = unpacked(names)
     if len(names) == 1:
-        name = re.sub(r'\.db3(\.zstd?)?$', '', names[0])
-        return Path(folder).name in (name, re.sub(r'_\d+$', '', name))
-    return len({re.sub(r'_\d+\.db3.*$', '', n) for n in names}) == 1
+        return Path(folder).name in recording_names(names[0])
+    return bool(names) and one_recording(names, Path(folder).name)
 
 
 def find_bags(folder):
@@ -3287,7 +4307,7 @@ def find_bags(folder):
         raise BagError('%s does not exist.' % root)
     if not root.is_dir():
         raise BagError('%s is a file, not a folder.' % root)
-    bags, unsupported, unreadable = [], [], []
+    bags, unreadable, empty = [], [], []
 
     def title(path):
         return root.name if path == root else str(path.relative_to(root))
@@ -3306,20 +4326,23 @@ def find_bags(folder):
             continue
         folders[:] = [f for f in folders if not f.startswith('.')]
         names = [f for f in names if not f.startswith('.')]
-        files = [f for f in names if re.search(r'\.db3(\.zstd?)?$', f) and os.path.isfile(str(here / f))]
-        files = [f for f in files if not (f.endswith(('.zstd', '.zst')) and f.rsplit('.', 1)[0] in files)]
+        files = [f for f in names if BAG_FILE.search(f) and os.path.isfile(str(here / f))]
+        files = unpacked(files)
         if files and is_bag_folder(here, files):
-            add(here, bag_files(here)[1])
-        else:
-            for f in files:
-                add(here / f, [here / f])
-        others = [f for f in names if f.endswith('.mcap')]
-        unsupported += [title(here)] if len(others) > 1 or others and (here / 'metadata.yaml').is_file() else [title(here / f) for f in others]
+            with contextlib.suppress(BagError):  # .db3 and .mcap files, and nothing says which ones are the bag
+                parts = bag_files(here)[1]
+                add(here, parts)
+                files = [f for f in files if f not in {p.name for p in parts}]  # such as a converted copy. Nothing is left out in silence
+        elif not files and 'metadata.yaml' in names:
+            with contextlib.suppress(OSError):
+                empty += [title(here)] if read_metadata((here / 'metadata.yaml').read_text('utf-8', 'replace')).get('relative_file_paths') else []
+        for f in files:
+            add(here / f, [here / f])
     progress.close()
 
     def order(text):
         return [natural_key(part) for part in Path(text).parts], text
-    return Search(root, sorted(bags, key=lambda b: order(b.title)), sorted(unsupported, key=order), sorted(unreadable, key=order))
+    return Search(root, sorted(bags, key=lambda b: order(b.title)), sorted(unreadable, key=order), sorted(empty, key=order))
 
 
 def measured(found):
@@ -3354,6 +4377,19 @@ def is_from(report, found):
         return (report.get('bag_bytes'), report.get('bag_changed')) == (found.size, found.changed)
 
 
+def beside(path):
+    """The folder for what is made from a bag: the one that the bag is in. For a single file of a bag folder that is the place next to the folder."""
+    path = Path(os.path.abspath(str(path)))
+    folder = path.parent
+    return folder.parent if path.is_file() and (folder / 'metadata.yaml').exists() else folder
+
+
+def export_name(found, root):
+    """The place for the export of a bag below a folder for all exports: the same subfolders, and a folder with the name of the bag."""
+    folder = beside(found.path)
+    return (folder.relative_to(root) if root == folder or root in folder.parents else Path()) / (bag_name(found.path) + '_export')
+
+
 def export_places(search, target=None):
     """The folder for the export of each bag: next to the bag, or in the target with the same subfolders. The export of another bag is never used."""
     def of_another(path, found):
@@ -3362,10 +4398,8 @@ def export_places(search, target=None):
             return bool(report) and not is_from(report, found)
     places, used = [], set()
     for found in search.bags:
-        folder = found.path.parent
-        if target:
-            folder = Path(target) if found.path == search.root else Path(target) / folder.relative_to(search.root)
-        name = path = folder / (bag_name(found.path) + '_export')
+        name = export_name(found, search.root)
+        name = path = Path(target) / name if target else beside(found.path) / name.name
         n = 1
         while str(path).lower() in used or of_another(path, found):
             n += 1
@@ -3377,7 +4411,7 @@ def export_places(search, target=None):
 
 def choices_for(found, choices):
     """The choices for one bag, with the names that were given to its guessed fields in the app."""
-    names = found.path.parent / (bag_name(found.path) + '_definitions')
+    names = beside(found.path) / (bag_name(found.path) + '_definitions')
     choices = copy.copy(choices)
     if str(names) not in choices.msgs and next(names.rglob('*.msg'), None):
         choices.msgs = [str(names)] + choices.msgs
@@ -3404,6 +4438,11 @@ def earlier_export(out, found, choices):
     found = measured(found)
     if (report.get('bag_bytes'), report.get('bag_changed')) != (found.size, found.changed):
         return 'taken', 'The bag has changed since it was exported to %s.' % out, None
+    unknown = {t['note'][len(NO_DEFINITION):] for t in report['topics'] if t['files'] and t['note'].startswith(NO_DEFINITION)}
+    installed = Library() if unknown else None
+    known = sorted(name for name in unknown if installed.missing(name) is None)
+    if known:
+        return 'taken', '%s has an export from before %s was known on this computer.' % (out, ', '.join(known)), None
     return 'same', '', report
 
 
@@ -3411,26 +4450,26 @@ def export_found(found, out, choices, force=False):
     """Exports one of many bags. What goes wrong is part of the result, so that the others can go on."""
     result = {'path': found.path, 'title': found.title, 'out': out, 'state': 'failed', 'complete': False, 'notes': [], 'messages': 0, 'report': None, 'full': False}
     try:
+        there = read_report(out)
         kind, why, report = earlier_export(out, found, choices)
         if not force and kind == 'same':
             missing = shortcomings(report)
-            return dict(result, state='before', complete=not missing, notes=missing, messages=sum(t['exported'] for t in report['topics']), report=report)
+            return dict(result, state='before', complete=not missing, notes=missing + guesses(report), messages=sum(t['exported'] for t in report['topics']), report=report)
         if not force and kind == 'taken':
             return dict(result, state='taken', notes=[why])
         with Bag(found.path) as bag:
-            notes = [n for f in bag.files for n in f.notes]
+            notes = [n for f in bag.files for n in f.notes if not f.left_out or n != not_ros(f.left_out, f.path.name)]  # the report has these topics
             if bag.damaged:  # before the choices: a damaged file does not show all topics, times and definitions
                 repair_for_reading(bag)
             unmatched = []
-            options = choices_for(found, choices).options(bag, out, force or kind == 'unfinished', unmatched)
+            options = choices_for(found, choices).options(bag, out, force or kind == 'unfinished', unmatched, there)
             notes += ['No topic matches %s.' % ', '.join(unmatched)] if unmatched else []
             if bag.topics and not options.topics:
-                return dict(result, state='nothing', complete=True, notes=['None of the chosen topics is in this bag.'])
+                others = [not_ros(options.left_out)] if options.left_out else []
+                return dict(result, state='nothing', complete=not others, notes=others or ['None of the chosen topics is in this bag.'])
             report = export(bag, options)
             missing, messages = shortcomings(report), sum(t['exported'] for t in report['topics'])
-            guessed = [t['topic'] for t in report['topics'] if t['layout_source'] == 'guessed' and t['files']]
-            notes += missing + repair_summary(bag)
-            notes += ['The layout was worked out from the data, so check the values: %s' % ', '.join(guessed)] if guessed else []
+            notes += missing + repair_summary(bag) + guesses(report)
             notes += [] if messages else ['There are no messages in the chosen time.' if bag.count and any(t.count for t in options.topics) else 'It has no messages.']
             return dict(result, state='incomplete' if missing else 'done', complete=not missing, notes=notes, messages=messages, report=report)
     except Stopped:
@@ -3448,6 +4487,19 @@ def export_found(found, out, choices, force=False):
 
 def show_info(bag, library=None):
     library = library or Library(bag_types=bag.definitions())
+    rows = []
+    for t in bag.topics.values():
+        try:
+            source = resolve(bag, t, library, guess=False).source if t.count else '-'
+        except sqlite3.DatabaseError:
+            source = 'damaged'
+            for f, tid, *_ in t.parts:
+                try:
+                    f.samples(tid)
+                except sqlite3.DatabaseError:
+                    f.damage = f.damage or 'some messages cannot be read'
+        source = 'unknown, can be guessed' if source == 'unknown' else source
+        rows.append((t.name, t.type, format(t.count, ','), '%.1f Hz' % t.rate if t.rate and t.rate < 1e6 else '', source))
     say(paint(bag.name, 'bold'))
     when = '%s, %s' % (iso_time(bag.start)[:19].replace('T', ' ') + ' UTC', human_duration(bag.end - bag.start)) if bag.count else 'no messages'
     say('  %s   %s   %s   %s%s' % (plural(len(bag.files), 'file'), human_size(bag.size), plural(bag.count, 'message'), when,
@@ -3459,17 +4511,11 @@ def show_info(bag, library=None):
             warn('%s is damaged: %s.%s' % (f.path.name, f.damage, '' if f.salvaged else ' Write a repaired copy with:  recover'))
     for problem in metadata_problems(bag) if not bag.damaged else ():
         warn(problem + ('' if 'not in the folder' in problem else ' Rebuild it with:  metadata'))
+    for line in bag.conflicts():
+        warn(line)
     say()
-    if not bag.topics:
+    if not rows:
         return
-    rows = []
-    for t in bag.topics.values():
-        try:
-            source = resolve(bag, t, library, guess=False).source if t.count else '-'
-        except sqlite3.DatabaseError:
-            source = 'damaged'
-        source = 'unknown, can be guessed' if source == 'unknown' else source
-        rows.append((t.name, t.type, format(t.count, ','), '%.1f Hz' % t.rate if t.rate and t.rate < 1e6 else '', source))
     table(('Topic', 'Type', 'Messages', 'Rate', 'Layout from'), rows, right=(2, 3))
 
 
@@ -3520,7 +4566,7 @@ def command_recover(args):
                 f.verify()
         for f in bag.damaged:
             say('%s: %s' % (f.path.name, f.damage))
-        unsaved = any(f.notes for f in bag.files)
+        unsaved = any(f.unsaved for f in bag.files)
         if not bag.damaged and not unsaved and not args.force:
             say(paint('The bag is healthy, so there is nothing to repair.', 'green') + ' Use --force to write a clean copy anyway.')
             for problem in metadata_problems(bag):
@@ -3540,9 +4586,12 @@ def show_recovery(bag, report, out):
     return EXIT_INCOMPLETE if has_losses(bag) else EXIT_OK
 
 
+LOSSES = ('missing', 'damaged_rows', 'cut_bytes', 'unfinished', 'skipped_bytes', 'uncounted', 'doubtful')
+
+
 def has_losses(bag):
     """Did the repair leave something behind?"""
-    return any(f.salvaged and any(f.salvaged[k] for k in ('missing', 'damaged_rows', 'cut_bytes')) for f in bag.files)
+    return any(f.salvaged and any(f.salvaged.get(k) for k in LOSSES) for f in bag.files)
 
 
 def rebuild_metadata(bag, output=None):
@@ -3554,8 +4603,8 @@ def rebuild_metadata(bag, output=None):
     target = Path(output) if output else folder / 'metadata.yaml'
     if target.is_dir():
         target = target / 'metadata.yaml'
-    if not output and bag.root.is_file() and len(list(folder.glob('*.db3*'))) > 1:
-        raise BagError('%s holds several .db3 files. Give the folder instead, or a target with -o.' % folder)
+    if not output and bag.root.is_file() and sum(bool(BAG_FILE.search(p.name)) for p in folder.iterdir()) > 1:
+        raise BagError('%s holds several bag files. Give the folder instead, or a target with -o.' % folder)
     problems = metadata_problems(bag)
     if not output and bag.metadata_path and not problems:
         say(paint('metadata.yaml is already correct.', 'green'))
@@ -3651,16 +4700,12 @@ def command_export_all(args):
 
 def left_out(search):
     """What a search could not take along, as texts."""
-    lines = []
-    for what, why in ((search.unsupported, '%s left out, because this tool reads .db3 bags only: %s'), (search.unreadable, '%s could not be read: %s')):
-        if what:
-            word = '.mcap bag' if what is search.unsupported else 'folder'
-            lines.append(why % (plural(len(what), word), ', '.join(what[:5]) + (' and %d more' % (len(what) - 5) if len(what) > 5 else '')))
-    return lines
+    return ['%s %s: %s' % (plural(len(what), 'folder'), why if len(what) > 1 else why.replace('have', 'has'), ', '.join(what[:5]) + (' and %d more' % (len(what) - 5) if len(what) > 5 else ''))
+            for what, why in ((search.unreadable, 'could not be read'), (search.empty, 'have a metadata.yaml, but no recording')) if what]
 
 
 def nothing_found(search):
-    return ' '.join(['No .db3 bags in %s or the folders below it.' % search.root] + left_out(search))
+    return ' '.join(['No .db3 or .mcap bags in %s or the folders below it.' % search.root] + left_out(search))
 
 
 COMMANDS = ('info', 'export', 'recover', 'metadata')
@@ -3673,7 +4718,7 @@ def build_parser():
 
     def command(name, function, text):
         p = commands.add_parser(name, help=text, description=text)
-        p.add_argument('bag', metavar='BAG', help='bag folder or .db3 file')
+        p.add_argument('bag', metavar='BAG', help='bag folder, .db3 file or .mcap file')
         p.set_defaults(function=function)
         return p
 
@@ -3686,7 +4731,7 @@ def build_parser():
     p = command('recover', command_recover, 'Write a clean copy of a damaged bag')
     p.add_argument('-o', '--output', metavar='DIR', help='folder for the repaired bag (default: <bag name>_recovered)')
     p.add_argument('--force', action='store_true', help='also when the bag is healthy or the folder has files in it')
-    p = command('metadata', command_metadata, 'Rebuild metadata.yaml from the database')
+    p = command('metadata', command_metadata, 'Rebuild metadata.yaml from the recorded data')
     p.add_argument('-o', '--output', metavar='FILE', help='write it here instead of into the bag folder')
     p = command('export', command_export, 'Export topics to CSV or JSONL')
     p.add_argument('-a', '--all', action='store_true', help='BAG is a folder: export every bag in it and in the folders below it, each to a folder of its own')
@@ -3703,7 +4748,7 @@ def build_parser():
     p.add_argument('--array-columns', type=int, default=32, metavar='N',
                    help='arrays up to this length get one column per element, longer ones one JSON cell (default: 32)')
     p.add_argument('--no-guess', action='store_true', help='write raw bytes for unknown types instead of guessing their layout')
-    p.add_argument('--force', action='store_true', help='replace files in an output folder that is not empty')
+    p.add_argument('--force', action='store_true', help='replace files of the same name in an output folder that is not empty. With --all: replace earlier exports')
     msgs(p)
     return parser
 
@@ -3727,6 +4772,12 @@ def main(argv=None):
         return args.function(args) if args else guided(typed_path(argv[0]) if argv else None)
     except BagError as e:
         print(paint('Error: ', 'red', stream=sys.stderr) + str(e), file=sys.stderr)
+        return EXIT_ERROR
+    except BrokenPipeError:  # such as: ros2bag2csv.py info my_run | head -3
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return EXIT_ERROR
+    except OSError as e:
+        print(paint('Error: ', 'red', stream=sys.stderr) + (e.strerror or str(e)) + (': %s' % e.filename if e.filename else ''), file=sys.stderr)
         return EXIT_ERROR
     except EOFError:  # Ctrl-D
         print()
@@ -3955,7 +5006,7 @@ def nearby_bags():
 
     def databases(folder):
         try:
-            return [p for p in folder.iterdir() if re.search(r'\.db3(\.zstd?)?$', p.name) and p.is_file()]
+            return [p for p in folder.iterdir() if BAG_FILE.search(p.name) and p.is_file()]
         except OSError:
             return []
     files = databases(here)
@@ -3986,7 +5037,7 @@ def choose_bag():
         pick = choose('Which bag?', [(name, details) for _, name, details in bags] + [('Another place ...', 'type or drop a path')])
         if pick < len(bags):
             return bags[pick][0]
-    return ask('Path of the bag (a folder or a .db3 file, you can drop it here)', check=existing)
+    return ask('Path of the bag (a folder, a .db3 or an .mcap file, you can drop it here)', check=existing)
 
 
 def fresh_folder(name, bases=(Path('.'),)):
@@ -4259,7 +5310,7 @@ def guided(path=None):
     """Asks what to do instead of expecting command line options."""
     if os.name == 'nt':
         os.system('')  # switches the old Windows console to escape codes
-    say(paint('ros2bag2csv ' + __version__, 'bold') + '   Export, inspect and repair ROS 2 .db3 bags. Recordings are never changed. Ctrl-C quits.')
+    say(paint('ros2bag2csv ' + __version__, 'bold') + '   Export, inspect and repair ROS 2 bags. Recordings are never changed. Ctrl-C quits.')
     say()
     msgs = []
     while True:

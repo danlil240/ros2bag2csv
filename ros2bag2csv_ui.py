@@ -62,11 +62,11 @@ class Busy(Exception):
 # ---------------------------------------------------------------------------------------------
 
 def databases(folder):
-    """Sizes and times of the .db3 files in a folder."""
+    """Sizes and times of the bag files in a folder."""
     found = []
     with contextlib.suppress(OSError), os.scandir(str(folder)) as entries:
         for entry in entries:
-            if re.search(r'\.db3(\.zstd?)?$', entry.name):
+            if core.BAG_FILE.search(entry.name):
                 with contextlib.suppress(OSError):
                     if entry.is_file():
                         found.append(entry.stat())
@@ -85,7 +85,7 @@ def list_folder(text):
             continue
         try:
             is_folder = path.is_dir()
-            parts = databases(path) if is_folder else [path.stat()] if re.search(r'\.db3(\.zstd?)?$', path.name) else []
+            parts = databases(path) if is_folder else [path.stat()] if core.BAG_FILE.search(path.name) else []
         except OSError:
             continue
         if parts:
@@ -317,11 +317,11 @@ class Session:
     def open(self, text):
         """Opens a bag. A folder that is no bag itself but has some in its subfolders gives a list of them, as find() does."""
         path = Path(os.path.abspath(str(core.typed_path(text))))
-        if path.is_dir() and not core.is_bag_folder(path, [n for n in os.listdir(str(path)) if re.search(r'\.db3(\.zstd?)?$', n)]):
+        if path.is_dir() and not core.is_bag_folder(path, [n for n in os.listdir(str(path)) if core.BAG_FILE.search(n)]):
             found = core.find_bags(path)
             if any(b.path.is_dir() or b.path.parent != path for b in found.bags):
                 return self._list(found)
-            if not found.bags and (found.unsupported or found.unreadable) and not list(path.glob('*.mcap')):
+            if not found.bags and core.left_out(found):
                 raise BagError(core.nothing_found(found))
         bag = core.Bag(path)
         old = self.__dict__.copy()
@@ -371,11 +371,7 @@ class Session:
 
     def _beside(self):
         """Where new folders go: next to the bag, or in the current folder if that is not possible."""
-        root = Path(os.path.abspath(str(self.bag.root)))
-        beside = root.parent
-        if root.is_file() and (beside / 'metadata.yaml').exists():
-            beside = beside.parent
-        return beside, Path.cwd()
+        return core.beside(self.bag.root), Path.cwd()
 
     def names_folder(self):
         beside, here = self._beside()
@@ -397,7 +393,7 @@ class Session:
         return {
             'path': str(self.path), 'name': bag.name, 'files': [f.path.name for f in bag.files], 'size': bag.size, 'messages': bag.count,
             'start': core.iso_time(bag.start) if bag.count else '', 'seconds': (bag.end - bag.start) / core.NS, 'distro': bag.distro,
-            'notes': [n for f in bag.files for n in f.notes], 'damage': damage, 'repair': core.repair_summary(bag), 'lost': core.has_losses(bag),
+            'notes': [n for f in bag.files for n in f.notes if n not in f.remarks], 'remarks': [n for f in bag.files for n in f.remarks] + bag.conflicts(), 'damage': damage, 'repair': core.repair_summary(bag), 'lost': core.has_losses(bag),
             'checked': self.checked, 'metadata': [] if damage else core.metadata_problems(bag), 'topics': topics, 'definitions': self.msgs,
             'out': str(core.fresh_folder(bag.name + '_export', self._beside())),
             'repaired_out': str(core.fresh_folder(bag.name + '_recovered', self._beside()))}
@@ -694,7 +690,7 @@ class Session:
         words += ['--end', end] if end else []
         words += self._words(formats, binary, array_columns, self.msgs, guess, force)
         options = core.Options(out, topics, tuple(f for f in FORMATS if f in formats), first, last, binary, array_columns, bool(force),
-                               self.library, bool(guess), choices.record())
+                               self.library, bool(guess), choices.record(), core.missed_topics(bag, choices.topics, choices.exclude))
         return options, core.shell_command(words[1:])
 
     def export(self, options, command):
@@ -727,7 +723,7 @@ class Session:
 
     def list_found(self):
         return self.found and {'root': str(self.found.root), 'left_out': core.left_out(self.found), 'bags': [
-            dict(b._asdict(), path=str(b.path)) for b in self.found.bags]}
+            dict(b._asdict(), path=str(b.path), place=str(core.export_name(b, self.found.root))) for b in self.found.bags]}
 
     def plan_batch(self, bags=(), target=None, formats=(), binary='files', array_columns=32, guess=True, msgs=(), force=False):
         """Checks the settings of the page. Returns ([(bag, folder for its export)], choices, force, target, the same as a command)."""
@@ -754,7 +750,7 @@ class Session:
 
     @staticmethod
     def earlier(plan, choices, *_):
-        """What is in the folders for the exports already: {path of the bag: (kind, why)}"""
+        """What is in the folders for the exports already: {path of the bag: (kind, why or what to know, is it complete?)}"""
         seen = {}
         for found, out in plan:
             try:
@@ -762,7 +758,8 @@ class Session:
             except OSError as e:  # the others can still be looked at
                 kind, why, report = 'taken', explain(e), None
             if kind:
-                seen[str(found.path)] = kind, why or ' '.join(core.shortcomings(report) if report else ())
+                missing = core.shortcomings(report) if report else []
+                seen[str(found.path)] = kind, why or ' '.join(missing + core.guesses(report) if report else ()), not missing
         return seen
 
     def export_batch(self, settings, plan, choices, force, folder, command):
@@ -944,7 +941,7 @@ def make_server(port=PORT):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='ros2bag2csv_ui.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('bag', nargs='?', metavar='BAG', help='bag folder or .db3 file to open')
+    parser.add_argument('bag', nargs='?', metavar='BAG', help='bag folder, .db3 file or .mcap file to open')
     parser.add_argument('--port', type=int, default=PORT, help='default: %d, or the next free one' % PORT)
     parser.add_argument('--no-browser', action='store_true', help='only print the address')
     args = parser.parse_args(argv)

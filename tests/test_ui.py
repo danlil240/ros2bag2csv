@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
-from bagkit import T0, Cdr, imu_like, make_db, pose, pose_bag, read_csv
+from bagkit import make_mcap, pose_mcap, read_mcap, T0, Cdr, imu_like, make_db, pose, pose_bag, read_csv
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'ros2bag2csv_ui.py'
 POSE, CHAT, WHEEL = (['/robot/pose', 'geometry_msgs/msg/PoseStamped'], ['/chatter', 'std_msgs/msg/String'],
@@ -554,6 +554,87 @@ def test_a_missing_file_is_named(tmp_path, missing):
     assert p.returncode == 1 and missing in p.stdout and str(tmp_path) in p.stdout and 'Traceback' not in p.stdout
 
 
+# .mcap bags
+
+def test_folders_show_mcap_bags(page, tmp_path):
+    pose_mcap(tmp_path / 'runs' / 'new' / '0_new_2026_12_24-15_10_58.mcap')
+    pose_mcap(tmp_path / 'runs' / 'new' / '1_new_2026_12_24-15_11_58.mcap')
+    pose_mcap(tmp_path / 'runs' / 'loose.mcap')
+    got = page.get('folder', path=str(tmp_path / 'runs'))
+    assert {e['name']: (e['kind'], e['files']) for e in got['entries']} == {'new': ('bag', 2), 'loose.mcap': ('bag', 1)}
+    assert page.get('folder', path=str(tmp_path / 'runs' / 'new'))['is_bag']
+
+
+def test_an_mcap_bag_can_be_looked_at_like_any_other(page, tmp_path, run):
+    messages = [m for i in range(200) for m in (
+        (0, T0 + i * 10**7, pose(i)), (1, T0 + i * 10**7 + 5, Cdr().string('hello %d' % i).done()), (2, T0 + i * 10**7 + 9, imu_like(i)))]
+    topics = [tuple(POSE), tuple(CHAT), tuple(WHEEL)]
+    seen = []
+    for path in make_db(tmp_path / 'a' / 'run_0.db3', topics, messages), make_mcap(tmp_path / 'b' / 'run_0.mcap', topics, messages, compression=''):
+        bag = page.open(path)
+        activity = page.get('activity')
+        topic = page.get('topic', name=POSE[0], type=POSE[1])
+        steps, at = [], page.get('message', name=CHAT[0], type=CHAT[1], at=0)
+        while len(steps) < 5:
+            steps.append((at['id'], at['iso'], at['values'], at['first'], at['last']))
+            at = page.get('message', name=CHAT[0], type=CHAT[1], file=at['file'], id=at['id'], step='next')
+        result = page.export([POSE, CHAT, WHEEL], tmp_path / (path.parent.name + '_out'))['result']
+        seen.append((bag['messages'], bag['start'], bag['seconds'], bag['topics'], activity, topic, steps, result['messages'], result['guessed']))
+    assert seen[0] == seen[1]
+    assert tables(tmp_path / 'a_out') == tables(tmp_path / 'b_out')
+
+
+def test_stepping_through_a_topic_with_two_channels_follows_the_time(page, tmp_path):
+    page.open(make_mcap(tmp_path / 'b_0.mcap', [tuple(CHAT), tuple(CHAT)], [(i % 2, T0 + i * 10**8, Cdr().string('n%d' % i).done()) for i in range(12)]))
+    at = page.get('message', name=CHAT[0], type=CHAT[1], at=0)
+    seen = [at['time']]
+    while not at['last']:
+        at = page.get('message', name=CHAT[0], type=CHAT[1], file=at['file'], id=at['id'], step='next')
+        seen.append(at['time'])
+    assert seen == pytest.approx([i / 10 for i in range(12)])
+
+
+@pytest.mark.parametrize('compression', ['', 'zstd'])
+def test_a_damaged_mcap_bag_is_repaired_on_opening_and_can_be_saved(page, tmp_path, compression):
+    if compression:
+        pytest.importorskip('compression.zstd')
+    path = pose_mcap(tmp_path / 'crash.mcap', count=500, compression=compression)
+    raw = path.read_bytes()
+    path.write_bytes(raw[:len(raw) * 2 // 3])
+    bag = page.open(path)
+    assert 'end of the file is missing' in bag['damage'][0] and any('recovered' in line for line in bag['repair']) and bag['lost']
+    page.post('recover', out=bag['repaired_out'])
+    assert page.wait()['result']['messages'] == bag['messages'] == len(read_mcap(tmp_path / 'crash_recovered' / 'crash.mcap'))
+    assert page.export([POSE], tmp_path / 'out')['result']['messages'] > 200
+    assert path.read_bytes() == raw[:len(raw) * 2 // 3]
+    healthy = page.open(tmp_path / 'crash_recovered')
+    assert healthy['messages'] == bag['messages'] and not healthy['damage'] and not healthy['metadata'] and not healthy['notes']
+
+
+def test_damage_in_an_mcap_bag_that_shows_up_later_is_repaired_too(page, tmp_path):
+    path = pose_mcap(tmp_path / 'b.mcap', count=500)
+    raw = bytearray(path.read_bytes())
+    at = raw.index(b'hello 250\0')
+    raw[at - 60:at + 200] = os.urandom(260)
+    path.write_bytes(raw)
+    page.open(path)
+    page.post('check')
+    page.wait()
+    bag = page.get('bag')
+    assert bag['checked'] and bag['damage'] and bag['lost'] and 990 < bag['messages'] < 1000
+
+
+def test_topics_that_are_not_ros_2_data_are_named(page, tmp_path, run):
+    path = make_mcap(tmp_path / 'b.mcap', [tuple(POSE), ('/status', 'Status')], [(0, T0, pose(0)), (1, T0 + 5, b'{}')], encodings={1: 'json'})
+    bag = page.open(path)
+    assert any('/status (json)' in line for line in bag['remarks']) and not bag['notes'] and not bag['damage']
+    assert [t['name'] for t in bag['topics']] == [POSE[0]]
+    page.export([POSE], tmp_path / 'one')
+    run('export', path, '-o', tmp_path / 'two')
+    one, two = (json.loads((tmp_path / n / 'export_report.json').read_text())['left_out'] for n in ('one', 'two'))
+    assert one == two == [{'topic': '/status', 'encoding': 'json'}]
+
+
 # A folder for all exports
 
 def test_exports_can_go_to_a_folder_of_their_own(page, tmp_path):
@@ -608,11 +689,9 @@ def test_a_folder_with_loose_files_only_still_opens_as_one_bag(page, tmp_path):
 def test_a_folder_without_bags(page, tmp_path):
     (tmp_path / 'x' / 'new').mkdir(parents=True)
     page.post('find', path=str(tmp_path / 'x'))
-    assert 'No .db3 bags' in page.wait('failed')['error']
-    (tmp_path / 'x' / 'new' / 'new_0.mcap').write_bytes(b'\x89MCAP')
-    for what in ('find', 'open'):
-        page.post(what, path=str(tmp_path / 'x'))
-        assert '.mcap' in page.wait('failed')['error']
+    assert 'No .db3 or .mcap bags' in page.wait('failed')['error']
+    page.post('open', path=str(tmp_path / 'x'))
+    assert 'no .mcap files' in page.wait('failed')['error']
     page.post('batch', expect=400, bags=['/x'], target=None, formats=['csv'])
 
 
@@ -625,6 +704,31 @@ def test_many_bags_are_exported_with_a_line_for_each(page, tmp_path):
     line = job['result']['bags'][2]
     assert line['out'] == str(tmp_path / 'out' / 'monday' / 'run_1_export') and line['messages'] == 20 and line['complete'] and Path(line['out'], 'chatter.csv').exists()
     assert job['result']['bags'][0]['notes'] and job['result']['folder'] == str(tmp_path / 'out') and job['result']['count'] == 4
+
+
+def test_mcap_bags_are_in_the_list_too(page, tmp_path, run):
+    root = field(tmp_path)
+    pose_mcap(root / 'new' / '0_new_2026_12_24-15_10_58.mcap', 5)
+    make_mcap(root / 'mixed.mcap', [tuple(POSE), ('/status', 'Status')], [(0, T0, pose(0)), (1, T0 + 5, b'{}')], encodings={1: 'json'})
+    page.post('open', path=str(root))
+    assert [b['title'] for b in page.wait()['result']['found']['bags']] == ['loose.db3', 'mixed.mcap', 'monday/run_1', 'new', 'tuesday/run_1']
+    body = batch(page, root, target=str(tmp_path / 'out'))
+    page.post('batch', **body)
+    job = page.wait()
+    assert states(job) == {'loose.db3': 'done', 'mixed.mcap': 'incomplete', 'monday/run_1': 'done', 'new': 'done', 'tuesday/run_1': 'done'}
+    assert (tmp_path / 'out' / 'new_export' / 'chatter.csv').exists()
+    got = page.post('batch-command', **body)
+    assert {e[0] for e in got['earlier'].values()} == {'same'} and '/status (json)' in got['earlier'][str(root / 'mixed.mcap')][1]
+    assert run(*shlex.split(got['command'])[2:])[0] == 3  # the same command finds the same exports
+
+
+def test_an_mcap_export_in_the_window_counts_as_done(page, tmp_path):
+    path = make_mcap(tmp_path / 'x' / 'mixed.mcap', [tuple(POSE), tuple(CHAT), ('/status', 'Status')],
+                     [(0, T0, pose(0)), (1, T0 + 5, Cdr().string('hi').done()), (2, T0 + 9, b'{}')], encodings={2: 'json'})
+    page.open(path)
+    page.export([POSE, CHAT], tmp_path / 'x' / 'mixed_export')
+    earlier = page.post('batch-command', **batch(page, tmp_path / 'x'))['earlier']
+    assert earlier[str(path)][0] == 'same' and '/status (json)' in earlier[str(path)][1]
 
 
 def test_only_chosen_bags_are_exported_next_to_themselves(page, tmp_path):
@@ -657,8 +761,39 @@ def test_an_earlier_export_with_something_missing_says_so(page, tmp_path):
     body = batch(page, tmp_path / 'x')
     page.post('batch', **body)
     assert states(page.wait()) == {'crash.db3': 'incomplete'}
-    kind, why = page.post('batch-command', **body)['earlier'][str(path)]
-    assert kind == 'same' and 'repaired copy' in why
+    kind, why, complete = page.post('batch-command', **body)['earlier'][str(path)]
+    assert kind == 'same' and 'repaired copy' in why and not complete
+
+
+def test_an_earlier_export_with_a_guessed_layout_still_says_so(page, tmp_path):
+    path = make_db(tmp_path / 'x' / 'w.db3', [tuple(WHEEL)], [(0, T0 + i * 10**7, imu_like(i)) for i in range(60)])
+    body = batch(page, tmp_path / 'x')
+    page.post('batch', **body)
+    page.wait()
+    kind, why, complete = page.post('batch-command', **body)['earlier'][str(path)]
+    assert kind == 'same' and 'check the values' in why and complete
+
+
+def test_the_list_says_where_an_export_goes(page, tmp_path):
+    pose_mcap(tmp_path / 'x' / 'monday' / 'run' / 'run_0.mcap', 3)
+    pose_bag(tmp_path / 'x' / 'monday' / 'run' / 'run_0.db3', 3)
+    (tmp_path / 'x' / 'monday' / 'run' / 'metadata.yaml').write_text('rosbag2_bagfile_information:\n  relative_file_paths:\n    - run_0.mcap\n')
+    page.post('find', path=str(tmp_path / 'x'))
+    bags = page.wait()['result']['found']['bags']
+    assert {b['title']: b['place'] for b in bags} == {'monday/run': 'monday/run_export', 'monday/run/run_0.db3': 'monday/run_0_export'}
+    body = batch(page, tmp_path / 'x', target=str(tmp_path / 'out'))
+    page.post('batch', **body)
+    assert {r['title']: r['out'] for r in page.wait()['result']['bags']} == {b['title']: str(tmp_path / 'out' / b['place']) for b in bags}
+
+
+def test_a_folder_that_lost_its_recording_is_named(page, tmp_path):
+    (tmp_path / 'x' / 'run').mkdir(parents=True)
+    (tmp_path / 'x' / 'run' / 'metadata.yaml').write_text('rosbag2_bagfile_information:\n  relative_file_paths:\n    - run_0.mcap\n')
+    page.post('open', path=str(tmp_path / 'x'))
+    assert 'no recording: run' in page.wait('failed')['error']
+    pose_bag(tmp_path / 'x' / 'ok.db3', 3)
+    page.post('find', path=str(tmp_path / 'x'))
+    assert 'no recording: run' in page.wait()['result']['found']['left_out'][0]
 
 
 def test_the_list_opens_after_the_open_bag_was_moved(page, tmp_path):

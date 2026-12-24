@@ -90,11 +90,30 @@ def test_the_command_finds_its_parts(home, tmp_path):
     assert code == 1 and '"exprot"' in said
 
 
+def helps(home):
+    """{command: its help}. The empty name stands for the options of the program itself."""
+    said = {name: sh(home, ROOT / 'ros2bag2csv', name, '--help')[1] for name in ('info', 'export', 'recover', 'metadata', 'browser')}
+    return dict(said, guided='', **{'': sh(home, 'python3', ROOT / 'ros2bag2csv.py', '--help')[1]})
+
+
 def test_the_skill_names_only_options_that_exist(home):
     text = (ROOT / 'skills' / 'ros2bag2csv' / 'SKILL.md').read_text('utf-8')
     head = text.split('---')[1]
     description = head.split('description: ')[1].strip()
     assert 'name: ros2bag2csv\n' in head and len(description) <= 1024 and ': ' not in description  # a colon would break the YAML
-    known = sh(home, ROOT / 'ros2bag2csv', 'export', '--help')[1]
+    known = ''.join(helps(home).values())
     options = set(re.findall(r'--[a-z][a-z-]+', text)) | {' ' + o for o in re.findall(r'`(-[a-z])\b', text)}
     assert len(options) > 8 and not [o for o in options if o not in known]
+
+
+def test_the_skill_names_every_command_and_option(home):
+    text = (ROOT / 'skills' / 'ros2bag2csv' / 'SKILL.md').read_text('utf-8')
+    missing = []
+    for command, said in helps(home).items():
+        lines = [line for line in text.splitlines() if re.search(r'ros2bag2csv %s\b' % command, line)] if command else [text]
+        missing += [] if lines else [command]
+        for short, name in re.findall(r'(?m)^  (?:(-\w), )?(--[a-z][a-z-]+)', said):
+            named = r'(?<![\w-])(%s)(?![\w-])' % '|'.join(filter(None, (short, name)))
+            where = text if command == 'export' else '\n'.join(lines)  # export has a table of its own for its options
+            missing += [] if name == '--help' or re.search(named, where) else ['%s %s' % (command, name)]
+    assert not missing

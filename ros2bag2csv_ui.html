@@ -1092,7 +1092,7 @@ function paintBag(path) {  // what is known about the export of one bag
   if (many.now === path) kind = 'now';
   else if (line) [kind, why] = [line.state, line.notes.join(' ')];
   else if (earlier && many.chosen.has(path)) [kind, why] = many.force ? ['', ''] : earlier;
-  const partly = kind === 'before' && !line.complete || kind === 'same' && why;  // exported earlier, with something missing
+  const partly = kind === 'before' && !line.complete || kind === 'same' && !earlier[2];  // exported earlier, with something missing
   at.state.className = 'state ' + (partly ? 'incomplete' : {before: 'done', same: 'done'}[kind] || kind);
   at.state.replaceChildren(...(kind ? [el('i', {'aria-hidden': 'true'}, partly ? '!' : STATES[kind][0]), STATES[kind][1]] : earlier && many.force && !line ? ['will be replaced'] : []));
   at.why.textContent = why;
@@ -1141,8 +1141,7 @@ function refreshSeveral() {
   tickAll();
   if ($('pick').hidden && app.place.on) requestAnimationFrame(() => { if ($('target')) $('target').scrollLeft = 1e5; });  // the end of the path says more than its start
   $('pick').hidden = !app.place.on;
-  const example = ((chosen[0] || bags[0]).title.replace(/\.(db3|mcap)(\.zstd?)?$/, '') + '_export');
-  $('where').textContent = app.place.on ? 'Subfolders are kept, for example ' + example : 'For example ' + example;
+  $('where').textContent = (app.place.on ? 'Subfolders are kept, for example ' : 'For example ') + (chosen[0] || bags[0]).place;
   $('go').disabled = busy || !chosen.length;
   $('go').textContent = chosen.length ? 'Export ' + plural(chosen.length, 'bag') : 'Export';
   const seen = chosen.map(b => many.earlier[b.path]).filter(e => e && e[0] !== 'unfinished');

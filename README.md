@@ -75,9 +75,12 @@ Go to a folder on the start page and press "Export all bags in this folder", or 
 | In one folder | `<folder>/monday/run_1_export` |
 
 - A bag that fails does not stop the rest. The list says for each bag whether its export is done, incomplete or failed, and why.
+- Several files in one folder are one bag if there is a `metadata.yaml`, or if they are numbered as ROS 2 does it: `run_0`, `run_1`, ... Otherwise each file is a bag.
 - If a folder has the same recording as `.db3` and as `.mcap`, both are in the list.
-- Bags that already have the same export are skipped, so after Stop just export again. For new recordings, open the folder again first. An export with other settings stays as it is, unless you tick "Replace earlier exports".
+- Bags that already have the same export are skipped, so after Stop just export again. For new recordings, open the folder again first. An export with other settings stays as it is, unless you tick "Replace earlier exports". That also removes tables and pictures of the old export that the new one does not have. Your own files in the folder stay.
 - The export of another bag with the same name is never replaced. The new one goes to `run_1_export_2`.
+- An export with a guessed layout is offered again once the definition is known, for example after you installed the package.
+- Two exports never write to the same folder at the same time. The second one says so and stops.
 - Names you gave to the fields of a guessed type are used if their folder `<bag>_definitions` is next to the bag.
 
 The same works in the browser page and in the terminal:
@@ -218,7 +221,7 @@ Garbage inside the bytes of a message cannot be recognized if the values are sti
 |---|---|
 | 0 | done, complete |
 | 1 | error, nothing useful was written |
-| 3 | done, but something is missing: lost messages, a repaired file, topics that are not ROS 2 data, raw bytes where no layout was found, or with `--all` a bag that was not exported |
+| 3 | done, but something is missing: lost messages, a file of the recording that is gone, a repaired file, topics that are not ROS 2 data, raw bytes where no layout was found, or with `--all` a bag that was not exported |
 | 130 | stopped with Ctrl-C; unfinished files end in `.part` |
 
 ## Not supported

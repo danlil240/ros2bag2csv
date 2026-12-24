@@ -717,6 +717,14 @@ def test_two_definitions_of_one_type_give_a_warning(tmp_path, run, split):
     assert code == 3 and 'different definitions of my_msgs/msg/Foo' in said and 'Exported 18 messages' in said
 
 
+def test_a_conflict_in_a_topic_that_is_not_exported_does_not_matter(tmp_path, run):
+    for n, text in enumerate(('float32 x\nfloat32 y\n', 'float32 y\nfloat32 x\n')):
+        make_mcap(tmp_path / 'b' / ('b_%d.mcap' % n), [('/foo', FOO), ('/chatter', 'std_msgs/msg/String')],
+                  [(i % 2, T0 + n * 10**9 + i, Cdr().string('hi').done() if i % 2 else Cdr().f32(1.5, 2.5).done()) for i in range(18)], definitions=[(FOO, 'ros2msg', text)])
+    assert run('export', tmp_path / 'b', '-o', tmp_path / 'one', '-t', '/chatter')[0] == 0
+    assert run('export', tmp_path / 'b', '-o', tmp_path / 'two', '-x', '/chatter')[0] == 3
+
+
 def test_definitions_that_differ_only_in_comments_are_no_conflict(tmp_path, run):
     for n in range(2):
         make_mcap(tmp_path / 'b' / ('b_%d.mcap' % n), [('/foo', FOO)], [(0, T0 + n * 10**9 + i, Cdr().f32(1.5).done()) for i in range(9)],

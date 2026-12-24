@@ -209,6 +209,15 @@ def test_a_file_of_a_bag_opens_the_whole_bag(screen, tmp_path, names, given, ope
     assert screen.whole_bag(str(tmp_path / given)) == str(tmp_path / opened)
 
 
+def test_a_file_next_to_the_bag_in_its_folder_is_opened_itself(screen, tmp_path):
+    folder = bag(tmp_path)
+    copy = pose_mcap(folder / 'run_0.mcap', 20)
+    (folder / 'metadata.yaml').write_text('rosbag2_bagfile_information:\n  relative_file_paths:\n    - run_0.db3\n')
+    assert screen.whole_bag(str(folder / 'run_0.db3')) == str(folder) and screen.whole_bag(str(copy)) == str(copy)
+    (folder / 'metadata.yaml').write_text('rosbag2_bagfile_information:\n  message_count: 5\n')  # nothing says which one is the bag
+    assert screen.whole_bag(str(folder / 'run_0.db3')) == str(folder / 'run_0.db3')
+
+
 def test_the_open_button_uses_the_file_dialog_of_the_system(app, tmp_path, monkeypatch):
     path = bag(tmp_path, files=2)
     window = app.start()

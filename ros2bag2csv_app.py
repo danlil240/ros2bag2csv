@@ -8,6 +8,7 @@
 # The window shows the page of ros2bag2csv_ui.py, served inside this process. What belongs to the desktop is done here:
 # title bar, file dialogs, dropped files, windows, and what was opened before.
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -88,13 +89,10 @@ def whole_bag(path):
     """The folder of the bag if this is one of its files, else the path itself."""
     path = Path(os.path.abspath(path))
     if core.BAG_FILE.search(path.name) and path.is_file():
-        try:
-            around = ui.list_folder(str(path.parent))
-        except (core.BagError, OSError):
-            return str(path)
-        files = [e for e in around['entries'] if e['kind'] == 'bag' and not e['folder']]
-        if around['is_bag'] or len(files) == 1 and path.parent.name in core.recording_names(path.name):
-            return str(path.parent)
+        with contextlib.suppress(core.BagError, OSError):
+            parts = [p.name for p in core.bag_files(path.parent)[1]]  # a converted copy in the same folder is not part of the bag
+            if ui.list_folder(str(path.parent))['is_bag'] and (path.name in parts or path.name.rsplit('.', 1)[0] in parts):
+                return str(path.parent)
     return str(path)
 
 

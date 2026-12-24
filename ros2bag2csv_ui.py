@@ -321,7 +321,7 @@ class Session:
             found = core.find_bags(path)
             if any(b.path.is_dir() or b.path.parent != path for b in found.bags):
                 return self._list(found)
-            if not found.bags and found.unreadable:
+            if not found.bags and core.left_out(found):
                 raise BagError(core.nothing_found(found))
         bag = core.Bag(path)
         old = self.__dict__.copy()
@@ -371,11 +371,7 @@ class Session:
 
     def _beside(self):
         """Where new folders go: next to the bag, or in the current folder if that is not possible."""
-        root = Path(os.path.abspath(str(self.bag.root)))
-        beside = root.parent
-        if root.is_file() and (beside / 'metadata.yaml').exists():
-            beside = beside.parent
-        return beside, Path.cwd()
+        return core.beside(self.bag.root), Path.cwd()
 
     def names_folder(self):
         beside, here = self._beside()
@@ -727,7 +723,7 @@ class Session:
 
     def list_found(self):
         return self.found and {'root': str(self.found.root), 'left_out': core.left_out(self.found), 'bags': [
-            dict(b._asdict(), path=str(b.path)) for b in self.found.bags]}
+            dict(b._asdict(), path=str(b.path), place=str(core.export_name(b, self.found.root))) for b in self.found.bags]}
 
     def plan_batch(self, bags=(), target=None, formats=(), binary='files', array_columns=32, guess=True, msgs=(), force=False):
         """Checks the settings of the page. Returns ([(bag, folder for its export)], choices, force, target, the same as a command)."""
@@ -754,7 +750,7 @@ class Session:
 
     @staticmethod
     def earlier(plan, choices, *_):
-        """What is in the folders for the exports already: {path of the bag: (kind, why)}"""
+        """What is in the folders for the exports already: {path of the bag: (kind, why or what to know, is it complete?)}"""
         seen = {}
         for found, out in plan:
             try:
@@ -762,7 +758,8 @@ class Session:
             except OSError as e:  # the others can still be looked at
                 kind, why, report = 'taken', explain(e), None
             if kind:
-                seen[str(found.path)] = kind, why or ' '.join(core.shortcomings(report) if report else ())
+                missing = core.shortcomings(report) if report else []
+                seen[str(found.path)] = kind, why or ' '.join(missing + core.guesses(report) if report else ()), not missing
         return seen
 
     def export_batch(self, settings, plan, choices, force, folder, command):

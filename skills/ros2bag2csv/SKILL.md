@@ -47,13 +47,13 @@ It finds every bag in the folder and its subfolders and writes each to `out/<sub
 |---|---|
 | 0 | complete |
 | 1 | error, nothing useful written; the message says why |
-| 3 | `info`: the bag is damaged. Other commands: written, but something is missing (lost messages, a repaired file, raw bytes, topics that are not ROS 2 data, see `left_out` in the report, or with `--all` a bag that was not exported). Tell the user what |
+| 3 | `info`: the bag is damaged. Other commands: written, but something is missing (lost messages, a file of the recording that is gone, see `missing_files` in the report, a repaired file, raw bytes, topics that are not ROS 2 data, see `left_out`, or with `--all` a bag that was not exported). Tell the user what |
 
 ## Export options
 
 | Option | Effect |
 |---|---|
-| `-o DIR` | output folder; the default is `<bag>_export` in the current folder. A folder with files in it is refused unless you add `--force` |
+| `-o DIR` | output folder; the default is `<bag>_export` in the current folder. A folder with files in it is refused unless you add `--force`, which replaces files of the same name. With `--all`, `--force` replaces earlier exports of the same bags |
 | `--all`, `--without BAG ...` | every bag below a folder; leave some out, by path or pattern: `"monday/test_*"` |
 | `-t TOPIC ...` / `-x TOPIC ...` | only these topics / all but these. Quote patterns: `"/camera/*"` |
 | `--start T`, `--end T` | seconds from the start of the bag, Unix time, or `2024-05-31T14:00:00`. Both ends are included |

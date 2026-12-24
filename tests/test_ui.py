@@ -761,8 +761,39 @@ def test_an_earlier_export_with_something_missing_says_so(page, tmp_path):
     body = batch(page, tmp_path / 'x')
     page.post('batch', **body)
     assert states(page.wait()) == {'crash.db3': 'incomplete'}
-    kind, why = page.post('batch-command', **body)['earlier'][str(path)]
-    assert kind == 'same' and 'repaired copy' in why
+    kind, why, complete = page.post('batch-command', **body)['earlier'][str(path)]
+    assert kind == 'same' and 'repaired copy' in why and not complete
+
+
+def test_an_earlier_export_with_a_guessed_layout_still_says_so(page, tmp_path):
+    path = make_db(tmp_path / 'x' / 'w.db3', [tuple(WHEEL)], [(0, T0 + i * 10**7, imu_like(i)) for i in range(60)])
+    body = batch(page, tmp_path / 'x')
+    page.post('batch', **body)
+    page.wait()
+    kind, why, complete = page.post('batch-command', **body)['earlier'][str(path)]
+    assert kind == 'same' and 'check the values' in why and complete
+
+
+def test_the_list_says_where_an_export_goes(page, tmp_path):
+    pose_mcap(tmp_path / 'x' / 'monday' / 'run' / 'run_0.mcap', 3)
+    pose_bag(tmp_path / 'x' / 'monday' / 'run' / 'run_0.db3', 3)
+    (tmp_path / 'x' / 'monday' / 'run' / 'metadata.yaml').write_text('rosbag2_bagfile_information:\n  relative_file_paths:\n    - run_0.mcap\n')
+    page.post('find', path=str(tmp_path / 'x'))
+    bags = page.wait()['result']['found']['bags']
+    assert {b['title']: b['place'] for b in bags} == {'monday/run': 'monday/run_export', 'monday/run/run_0.db3': 'monday/run_0_export'}
+    body = batch(page, tmp_path / 'x', target=str(tmp_path / 'out'))
+    page.post('batch', **body)
+    assert {r['title']: r['out'] for r in page.wait()['result']['bags']} == {b['title']: str(tmp_path / 'out' / b['place']) for b in bags}
+
+
+def test_a_folder_that_lost_its_recording_is_named(page, tmp_path):
+    (tmp_path / 'x' / 'run').mkdir(parents=True)
+    (tmp_path / 'x' / 'run' / 'metadata.yaml').write_text('rosbag2_bagfile_information:\n  relative_file_paths:\n    - run_0.mcap\n')
+    page.post('open', path=str(tmp_path / 'x'))
+    assert 'no recording: run' in page.wait('failed')['error']
+    pose_bag(tmp_path / 'x' / 'ok.db3', 3)
+    page.post('find', path=str(tmp_path / 'x'))
+    assert 'no recording: run' in page.wait()['result']['found']['left_out'][0]
 
 
 def test_the_list_opens_after_the_open_bag_was_moved(page, tmp_path):

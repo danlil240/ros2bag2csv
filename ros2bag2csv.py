@@ -4,6 +4,7 @@
   ros2bag2csv.py [BAG]                   guided mode: asks what to do
   ros2bag2csv.py info     BAG            what is in the bag, and is it healthy
   ros2bag2csv.py export   BAG            one CSV (or JSONL) file per topic
+  ros2bag2csv.py export --all FOLDER     the same for every bag in a folder and its subfolders
   ros2bag2csv.py recover  BAG            write a clean copy of a damaged bag
   ros2bag2csv.py metadata BAG            rebuild a missing or broken metadata.yaml
 
@@ -1402,7 +1403,7 @@ def bag_files(path):
     if not found:
         inside = sorted({p.parent for pattern in ('*/*.db3', '*/*.db3.zstd') for p in path.glob(pattern)})
         if inside:
-            raise BagError('%s holds %s. Choose one of them:\n%s' % (path, plural(len(inside), 'bag'), '\n'.join('  %s' % p for p in inside)))
+            raise BagError('%s holds %s. Choose one of them, or export them all with "export --all":\n%s' % (path, plural(len(inside), 'bag'), '\n'.join('  %s' % p for p in inside)))
         if list(path.glob('*.mcap')):
             raise BagError('%s is an MCAP bag. This tool reads .db3 (SQLite) bags only.' % path)
         raise BagError('No .db3 files in %s.' % path)
@@ -3493,6 +3494,10 @@ def command_metadata(args):
 
 
 def command_export(args):
+    if args.all:
+        return command_export_all(args)
+    if args.without:
+        raise BagError('--without needs --all.')
     with Bag(args.bag) as bag:
         out = args.output or bag.name + '_export'
         check_out_dir(Options(out, force=args.force))
@@ -3509,6 +3514,70 @@ def chosen(args):
     """The options of the command line for an export."""
     return Choices(('csv', 'jsonl') if args.format == 'both' else (args.format,), args.topics, args.exclude, args.start, args.end,
                    args.binary, args.array_columns, not args.no_guess, args.msgs)
+
+
+STATES = {'done': 'done', 'incomplete': 'incomplete', 'failed': 'failed', 'before': 'done before', 'taken': 'not replaced', 'nothing': 'left out'}
+
+
+def command_export_all(args):
+    choices, target = chosen(args), Path(args.output).expanduser() if args.output else None
+    Library(choices.msgs)  # so that a wrong path is reported once, and not for every bag
+    if target and target.exists() and not target.is_dir():
+        raise BagError('%s is a file. Give a folder with -o.' % target)
+    search = find_bags(args.bag)
+    if not search.bags:
+        raise BagError(nothing_found(search))
+    plan = list(zip(search.bags, export_places(search, target)))
+    for pattern in args.without or ():
+        hits = [b.title for b in search.bags if b.title == pattern or fnmatch.fnmatchcase(b.title, pattern)]
+        if not hits:
+            raise BagError('No bag matches "%s". There are:\n%s' % (pattern, '\n'.join('  ' + b.title for b in search.bags)))
+        plan = [(b, out) for b, out in plan if b.title not in hits]
+    if not plan:
+        raise BagError('--without leaves no bag to export.')
+    results = []
+    try:
+        for n, (found, out) in enumerate(plan, 1):
+            say(paint('[%d/%d] %s' % (n, len(plan), found.title), 'bold'))
+            result = export_found(found, out, choices, args.force)
+            results.append(result)
+            if result['state'] in ('done', 'incomplete'):
+                show_report(result['report'], out)
+            elif result['state'] == 'before':
+                say('Already exported to %s' % out)
+            else:
+                warn(result['notes'][0])
+            if result['full']:
+                break
+    except KeyboardInterrupt:
+        say('\n%d of %s are finished. The same command goes on with the rest.' % (len(results), plural(len(plan), 'bag')))
+        raise
+    say()
+    table(['Bag', 'Result', 'Messages', 'What to know'], [
+        (r['title'], STATES[r['state']], format(r['messages'], ',') if r['report'] else '', ' '.join(r['notes'])) for r in results], right=(2,))
+    if len(results) < len(plan):
+        warn('The disk is full, so %s were not exported.' % plural(len(plan) - len(results), 'bag'))
+    for line in left_out(search):
+        warn(line)
+    if any(r['state'] == 'taken' for r in results):
+        say('To replace earlier exports add --force, or choose another folder with -o.')
+    if not any(r['state'] in ('done', 'incomplete', 'before') for r in results):
+        return EXIT_ERROR
+    return EXIT_OK if all(r['complete'] for r in results) and not left_out(search) else EXIT_INCOMPLETE
+
+
+def left_out(search):
+    """What a search could not take along, as texts."""
+    lines = []
+    for what, why in ((search.unsupported, '%s left out, because this tool reads .db3 bags only: %s'), (search.unreadable, '%s could not be read: %s')):
+        if what:
+            word = '.mcap bag' if what is search.unsupported else 'folder'
+            lines.append(why % (plural(len(what), word), ', '.join(what[:5]) + (' and %d more' % (len(what) - 5) if len(what) > 5 else '')))
+    return lines
+
+
+def nothing_found(search):
+    return ' '.join(['No .db3 bags in %s or the folders below it.' % search.root] + left_out(search))
 
 
 COMMANDS = ('info', 'export', 'recover', 'metadata')
@@ -3537,7 +3606,10 @@ def build_parser():
     p = command('metadata', command_metadata, 'Rebuild metadata.yaml from the database')
     p.add_argument('-o', '--output', metavar='FILE', help='write it here instead of into the bag folder')
     p = command('export', command_export, 'Export topics to CSV or JSONL')
-    p.add_argument('-o', '--output', metavar='DIR', help='output folder (default: <bag name>_export)')
+    p.add_argument('-a', '--all', action='store_true', help='BAG is a folder: export every bag in it and in the folders below it, each to a folder of its own')
+    p.add_argument('--without', nargs='+', metavar='BAG', help='with --all: leave these bags out; paths below the folder, patterns such as "*/test_*" work')
+    p.add_argument('-o', '--output', metavar='DIR', help='output folder (default: <bag name>_export). With --all it gets a folder for each bag, '
+                                                         'in the same subfolders (default: next to each bag)')
     p.add_argument('-t', '--topics', nargs='+', metavar='TOPIC', help='only these topics; patterns such as "/camera/*" work')
     p.add_argument('-x', '--exclude', nargs='+', metavar='TOPIC', help='leave these topics out')
     p.add_argument('-f', '--format', choices=('csv', 'jsonl', 'both'), default='csv', help='default: csv')

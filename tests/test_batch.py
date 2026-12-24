@@ -283,3 +283,107 @@ def test_the_report_says_how_it_was_made(ros2bag2csv, tmp_path, run):
     assert report['bag_bytes'] == path.stat().st_size
     assert report['settings'] == {'topics': ['/chatter'], 'exclude': [], 'formats': ['csv', 'jsonl'], 'start': '0.05', 'end': None, 'binary': 'files',
                                   'array_columns': 32, 'guess': True, 'definitions': []}
+
+
+# The command line
+
+def lines(text):
+    """The table at the end: {bag: the rest of its line}"""
+    rows = text.split('Bag ')[-1].splitlines()[1:]
+    return {r.split()[0]: ' '.join(r.split()[1:]) for r in rows if r.startswith('  ')}
+
+
+def test_export_all_from_the_command_line(tmp_path, run):
+    root = field(tmp_path)
+    code, text = run('export', '--all', root, '-o', tmp_path / 'out', '-f', 'both')
+    assert code == 0, text
+    assert lines(text) == {'loose/a.db3': 'done 6', 'loose/b.db3': 'done 6', 'monday/run_1': 'done 20', 'tuesday/run_1': 'done 14'}
+    assert (tmp_path / 'out' / 'monday' / 'run_1_export' / 'chatter.jsonl').exists()
+    code, text = run('export', '--all', root, '-o', tmp_path / 'out', '-f', 'both')
+    assert code == 0 and set(lines(text).values()) == {'done before 6', 'done before 20', 'done before 14'}
+    code, text = run('export', '--all', root, '-o', tmp_path / 'out')
+    assert code == 1 and 'not replaced' in text and '--force' in text and 'other settings' in text
+    assert run('export', '--all', root, '-o', tmp_path / 'out', '--force')[0] == 0
+
+
+def test_without_a_target_the_exports_go_next_to_the_bags(tmp_path, run, monkeypatch):
+    root = field(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert run('export', '--all', 'field')[0] == 0
+    assert (root / 'monday' / 'run_1_export' / 'chatter.csv').exists() and os.listdir(str(tmp_path)) == ['field']
+
+
+def test_a_relative_target_and_the_current_folder(tmp_path, run, monkeypatch):
+    monkeypatch.chdir(field(tmp_path))
+    assert run('export', '--all', '.', '-o', '../out')[0] == 0
+    assert (tmp_path / 'out' / 'loose' / 'a_export' / 'chatter.csv').exists()
+
+
+def test_the_exit_code_says_whether_something_is_missing(tmp_path, run):
+    root = field(tmp_path)
+    (root / 'loose' / 'a.db3').write_text('nothing useful')
+    code, text = run('export', '--all', root)
+    assert code == 3 and lines(text)['loose/a.db3'].startswith('failed') and lines(text)['tuesday/run_1'] == 'done 14'
+    assert run('export', '--all', root / 'loose', '--without', 'b.db3')[0] == 1  # nothing was written
+
+
+def test_bags_can_be_left_out(tmp_path, run):
+    root = field(tmp_path)
+    code, text = run('export', '--all', root, '--without', 'loose/*', 'monday/run_1')
+    assert code == 0 and list(lines(text)) == ['tuesday/run_1']
+    code, text = run('export', '--all', root, '--without', 'munday/*')
+    assert code == 1 and 'No bag matches "munday/*"' in text
+    assert 'needs --all' in run('export', root / 'loose' / 'a.db3', '--without', 'x')[1]
+
+
+def test_topics_and_times_work_for_all_bags(tmp_path, run):
+    root = field(tmp_path)
+    make_db(root / 'other.db3', [('/other', 'std_msgs/msg/String')], [(0, T0, Cdr().string('hi').done())])
+    code, text = run('export', '--all', root, '-t', '/chatter', '--end', '0.015')
+    assert code == 0 and lines(text)['monday/run_1'] == 'done 4' and lines(text)['other.db3'].startswith('left out')
+    assert run('export', '--all', root, '-t', '/typo', '-o', tmp_path / 'out')[0] == 1
+
+
+def test_bags_that_cannot_be_exported_here_are_named(tmp_path, run):
+    root = field(tmp_path)
+    (root / 'new').mkdir()
+    (root / 'new' / 'new_0.mcap').write_bytes(b'\x89MCAP')
+    code, text = run('export', '--all', root)
+    assert code == 3 and 'new/new_0.mcap' in text and '.mcap' in text
+    code, text = run('export', '--all', root / 'new')
+    assert code == 1 and 'No .db3 bags' in text and '1 .mcap bag' in text
+
+
+@pytest.mark.parametrize('words, reason', [(['gone'], 'does not exist'), (['field/loose/a.db3'], 'not a folder'), (['field', '-m', 'gone'], 'definitions path'),
+                                           (['field', '-o', 'field/loose/a.db3'], 'is a file'), (['empty'], 'No .db3 bags')])
+def test_mistakes_are_explained_once(tmp_path, run, monkeypatch, words, reason):
+    field(tmp_path)
+    (tmp_path / 'empty').mkdir()
+    monkeypatch.chdir(tmp_path)
+    code, text = run('export', '--all', *words)
+    assert code == 1 and text.count(reason) == 1 and 'Traceback' not in text
+
+
+def test_a_full_disk_ends_the_run(ros2bag2csv, tmp_path, run, monkeypatch):
+    def full(*_):
+        raise OSError(errno.ENOSPC, 'No space left on device')
+    monkeypatch.setattr(ros2bag2csv, 'export', full)
+    code, text = run('export', '--all', field(tmp_path))
+    assert code == 1 and list(lines(text)) == ['loose/a.db3'] and '3 bags were not exported' in text
+
+
+def test_a_folder_of_bags_points_to_the_option(tmp_path, run):
+    code, text = run('export', field(tmp_path) / 'monday')
+    assert code == 1 and 'export --all' in text
+
+
+def test_ctrl_c_says_how_to_go_on(ros2bag2csv, tmp_path, run, monkeypatch):
+    real = ros2bag2csv.export
+
+    def stop_at_monday(bag, options):
+        if bag.name == 'run_1':
+            raise KeyboardInterrupt
+        return real(bag, options)
+    monkeypatch.setattr(ros2bag2csv, 'export', stop_at_monday)
+    code, text = run('export', '--all', field(tmp_path))
+    assert code == 130 and '2 of 4 bags are finished' in text

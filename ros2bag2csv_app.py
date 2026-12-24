@@ -59,16 +59,19 @@ def state_file():
 
 
 def load_state():
-    """{recent: paths, size: [width, height], maximized}. Anything strange in the file is ignored."""
+    """{recent: paths, size: [width, height], maximized, target: {on, folder}}. Anything strange in the file is ignored."""
     try:
         got = json.loads(state_file().read_text('utf-8'))
     except (OSError, ValueError):
         got = {}
     got = got if isinstance(got, dict) else {}
-    recent, size = got.get('recent'), got.get('size')
+    recent, size, target = got.get('recent'), got.get('size'), got.get('target')
+    target = target if isinstance(target, dict) else {}
+    folder = target.get('folder') if isinstance(target.get('folder'), str) else ''
     good_size = isinstance(size, list) and len(size) == 2 and all(type(n) is int and 300 <= n <= 10000 for n in size)
     return {'recent': [p for p in recent if isinstance(p, str)][:8] if isinstance(recent, list) else [],
-            'size': size if good_size else [1240, 820], 'maximized': got.get('maximized') is True}
+            'size': size if good_size else [1240, 820], 'maximized': got.get('maximized') is True,
+            'target': {'on': target.get('on') is True and bool(folder), 'folder': folder}}  # where exports go; off: next to the bag
 
 
 def save_state(**changes):
@@ -79,7 +82,7 @@ def save_state(**changes):
         part.write_text(json.dumps(dict(load_state(), **changes), indent=2, ensure_ascii=False) + '\n', 'utf-8')
         os.replace(str(part), str(path))
     except OSError as e:
-        core.warn('The list of opened bags could not be saved: %s' % e)
+        core.warn('The settings of the app could not be saved: %s' % e)
 
 
 def whole_bag(path):
@@ -108,7 +111,7 @@ def desktop_settings():
 # ---------------------------------------------------------------------------------------------
 
 class Window(Gtk.ApplicationWindow):
-    """One bag, or the start page. Every window has its own server, on a port that only this computer can reach."""
+    """One bag, a list of bags to export, or the start page. Every window has its own server, on a port that only this computer can reach."""
 
     def __init__(self, app, path=None):
         super().__init__(application=app, title=NAME, icon_name=APP_ID)
@@ -200,6 +203,12 @@ class Window(Gtk.ApplicationWindow):
             self.home.set_visible(bool(self.path))
         elif message['what'] == 'recent':
             save_state(recent=[message['path']] + [p for p in load_state()['recent'] if p != message['path']][:7])
+        elif message['what'] == 'target':
+            if 'target' in message:
+                save_state(target=message['target'])
+            answer = load_state()['target']
+        elif message['what'] == 'open':  # a bag of the list, in a window of its own
+            self.get_application().open_paths([message['path']])
         send(answer)
         return True
 
@@ -222,7 +231,7 @@ class Window(Gtk.ApplicationWindow):
         return bool(job and job.state == 'running')
 
     def empty(self):
-        return not self.server.session.bag and not self.busy()
+        return not self.server.session.bag and not self.server.session.found and not self.busy()
 
     def start_folder(self):
         """Where dialogs and the list of bags begin: beside the last bag, unless the app was started in some folder."""

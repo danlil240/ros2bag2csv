@@ -3294,13 +3294,17 @@ def command_metadata(args):
 
 def command_export(args):
     with Bag(args.bag) as bag:
-        options = Options(
-            args.output or bag.name + '_export', select_topics(bag, args.topics, args.exclude),
-            ('csv', 'jsonl') if args.format == 'both' else (args.format,), parse_time(args.start, bag), parse_time(args.end, bag),
-            args.binary, args.array_columns, args.force, Library(args.msgs, bag.definitions()), not args.no_guess)
+        out = args.output or bag.name + '_export'
+        check_out_dir(Options(out, force=args.force))
         for f in bag.files:
             for note in f.notes:
                 warn(note)
+        if bag.damaged:  # before the options: a damaged file does not show all topics, times and definitions
+            repair_for_reading(bag)
+        options = Options(
+            out, select_topics(bag, args.topics, args.exclude),
+            ('csv', 'jsonl') if args.format == 'both' else (args.format,), parse_time(args.start, bag), parse_time(args.end, bag),
+            args.binary, args.array_columns, args.force, Library(args.msgs, bag.definitions()), not args.no_guess)
         return show_report(export(bag, options), options.out_dir)
 
 

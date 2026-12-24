@@ -222,6 +222,31 @@ def test_export_of_a_damaged_bag_repairs_a_copy_first(tmp_path, run):
     assert len(read_csv(tmp_path / 'out' / 'pose.csv')) == 300 and before == 330
 
 
+def test_export_of_a_bag_with_a_wiped_start_has_its_topics(tmp_path, run):
+    bag = pose_bag(tmp_path / 'b_0.db3', count=200)
+    patch(bag, 0, bytes(100))  # nothing can be read before the repair, not even the names of the topics
+    code, text = run('export', bag, '-o', tmp_path / 'all')
+    assert code == 3 and 'Exported 400 messages from 2 topics' in text
+    code, text = run('export', bag, '-t', '/robot/*', '--start', '0.5', '--end', '1', '-o', tmp_path / 'part')
+    assert code == 3 and [r['pose.position.x'] for r in read_csv(tmp_path / 'part' / 'robot__pose.csv')] == ['%d.0' % i for i in range(50, 101)]
+    assert not (tmp_path / 'part' / 'chatter.csv').exists()
+    code, text = run('export', bag, '-t', '/nope', '-o', tmp_path / 'none')
+    assert code == 1 and '/robot/pose' in text and not (tmp_path / 'none').exists()
+    code, text = run('export', bag, '-o', tmp_path / 'all')
+    assert code == 1 and 'already has files' in text and 'recovered' not in text  # said at once, not after a long repair
+
+
+def test_export_of_a_split_bag_uses_what_only_the_damaged_file_has(tmp_path, run):
+    d = tmp_path / 's'
+    make_db(d / 's_0.db3', [('/pose', 'geometry_msgs/msg/PoseStamped'), ('/log', 'std_msgs/msg/String')],
+            [m for i in range(100) for m in ((0, T0 + i * 10**7, pose(i)), (1, T0 + i * 10**7, Cdr().string('text %d' % i).done()))])
+    make_db(d / 's_1.db3', [('/pose', 'geometry_msgs/msg/PoseStamped')], [(0, T0 + i * 10**7, pose(i)) for i in range(100, 200)])
+    patch(d / 's_0.db3', 0, bytes(100))
+    code, text = run('export', d, '--start', '0.5', '--end', '1.5', '-o', tmp_path / 'out')  # counted from the start of the damaged file
+    assert code == 3 and [r['pose.position.x'] for r in read_csv(tmp_path / 'out' / 'pose.csv')] == ['%d.0' % i for i in range(50, 151)]
+    assert len(read_csv(tmp_path / 'out' / 'log.csv')) == 50
+
+
 def test_damage_that_only_shows_while_reading_is_repaired_too(tmp_path, run):
     bag = mixed_bag(tmp_path / 'b_0.db3')
     data = bag.read_bytes()

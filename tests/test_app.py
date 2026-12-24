@@ -354,6 +354,16 @@ def test_a_bag_of_the_list_opens_in_a_window_of_its_own(app, tmp_path):
     assert window.header.get_title() == 'monday'
 
 
+def test_the_filter_limits_what_the_box_for_all_changes(app, tmp_path):
+    app.start(field(tmp_path))
+    app.see("document.querySelectorAll('#bags .bagrow').length === 3")
+    typed = "(() => { const i = document.querySelector('.tools input'); i.value = '%s'; i.dispatchEvent(new Event('input')); const a = document.getElementById('all'); return [a.checked, a.indeterminate]; })()"
+    assert app.js(typed % 'day') == [True, False]
+    app.js("document.getElementById('all').click()")
+    assert app.js(typed % '') == [False, True] and app.js("document.getElementById('chosen').textContent") == '1 of 3 bags chosen'
+    assert app.js(typed % 'broken') == [True, False]
+
+
 def test_chosen_bags_go_to_one_folder_and_are_skipped_the_next_time(app, tmp_path, screen):
     root = field(tmp_path)
     (root / 'broken.db3').unlink()

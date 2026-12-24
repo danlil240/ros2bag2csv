@@ -587,16 +587,21 @@ def states(job):
 @pytest.mark.parametrize('what', ['find', 'open'])
 def test_a_folder_with_bags_below_it_gives_a_list(page, tmp_path, what):
     root = field(tmp_path)
-    if what == 'open':
-        (root / 'loose.db3').unlink()
     page.post(what, path=str(root))
     found = page.wait()['result']['found']
     assert found['root'] == str(root) and not found['left_out']
-    assert [b['title'] for b in found['bags']] == ['loose.db3', 'monday/run_1', 'tuesday/run_1'][what == 'open':]
+    assert [b['title'] for b in found['bags']] == ['loose.db3', 'monday/run_1', 'tuesday/run_1']
     assert found['bags'][-2]['files'] == 2 and found['bags'][-1]['size'] == (root / 'tuesday' / 'run_1' / 'run_1_0.db3').stat().st_size
     assert page.get('state')['found'] == found and page.get('state')['bag'] is None
     page.open(root / 'monday' / 'run_1')
     assert page.get('state')['found'] is None
+
+
+def test_a_folder_with_loose_files_only_still_opens_as_one_bag(page, tmp_path):
+    for name in ('morning.db3', 'evening.db3'):
+        pose_bag(tmp_path / 'day' / name, 5)
+    (tmp_path / 'day' / 'notes').mkdir()
+    assert page.open(tmp_path / 'day')['messages'] == 20 and page.get('state')['found'] is None
 
 
 def test_a_folder_without_bags(page, tmp_path):
@@ -643,6 +648,16 @@ def test_earlier_exports_are_known_before_the_start(page, tmp_path):
     assert states(page.wait()) == {'loose.db3': 'before', 'monday/run_1': 'taken', 'tuesday/run_1': 'done'}
     page.post('batch', **dict(body, force=True))
     assert set(states(page.wait()).values()) == {'done'}
+
+
+def test_an_earlier_export_with_something_missing_says_so(page, tmp_path):
+    path = pose_bag(tmp_path / 'x' / 'crash.db3', 3000)
+    path.write_bytes(path.read_bytes()[:-60000])
+    body = batch(page, tmp_path / 'x')
+    page.post('batch', **body)
+    assert states(page.wait()) == {'crash.db3': 'incomplete'}
+    kind, why = page.post('batch-command', **body)['earlier'][str(path)]
+    assert kind == 'same' and 'repaired copy' in why
 
 
 def test_an_export_of_all_topics_in_the_window_counts_as_done(page, tmp_path):

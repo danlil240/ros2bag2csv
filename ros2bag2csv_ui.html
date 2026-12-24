@@ -500,9 +500,14 @@ const commandBox = text => el('div', {class: 'command'}, el('div', {class: 'text
 // ---------- Choosing files and folders ----------
 function folderList(onbag, onfolder) {  // a panel that shows one folder at a time
   const crumbs = el('div', {class: 'crumbs'}), entries = el('div', {class: 'entries'}), panel = el('div', {class: 'panel'}, crumbs, entries);
-  panel.go = async path => {
+  panel.go = async (path, near) => {  // near: if the folder does not exist, the closest one above it is fine
     let got;
-    try { got = await get('folder', path ? {path} : null); } catch (e) { tell('bad', e.message); return; }
+    try { got = await get('folder', path ? {path} : null); } catch (e) {
+      const above = near && path.replace(/[\\/][^\\/]*[\\/]?$/, '');
+      if (above && above !== path) return panel.go(above, true);
+      tell('bad', e.message);
+      return;
+    }
     panel.path = got.path;
     const cut = got.path.includes('\\') ? '\\' : '/';
     const parts = got.path.split(cut).filter(Boolean), absolute = got.path.startsWith(cut);
@@ -555,7 +560,7 @@ async function askFolder(title, text, start, ok, keepName) {  // resolves with a
       el('div', {}, el('h2', {}, title), text ? el('p', {class: 'dim'}, text) : null), el('div', {class: 'told-here'}), input, list,
       el('div', {class: 'end'}, el('button', {type: 'button', class: 'button', onclick: () => d.close()}, 'Cancel'), el('button', {class: 'button main'}, ok))));
     d.addEventListener('close', () => resolve(answer));
-    list.go(name ? start.slice(0, -name.length) : start || app.folder);
+    list.go(name ? start.slice(0, -name.length) : start || app.folder, true);
     input.focus();
   });
 }
@@ -1067,6 +1072,12 @@ function drawBags() {
     paintBag(b.path);
     return row;
   }), ...(list.length ? [] : [el('div', {class: 'empty'}, 'No bag matches the filter.')]));
+  tickAll();
+}
+function tickAll() {  // the box above the shown bags
+  const shown = shownBags(), ticked = shown.filter(b => app.several.chosen.has(b.path)).length;
+  $('all').checked = ticked > 0 && ticked === shown.length;
+  $('all').indeterminate = ticked > 0 && ticked < shown.length;
 }
 
 function paintBag(path) {  // what is known about the export of one bag
@@ -1077,7 +1088,7 @@ function paintBag(path) {  // what is known about the export of one bag
   if (many.now === path) kind = 'now';
   else if (line) [kind, why] = [line.state, line.notes.join(' ')];
   else if (earlier && many.chosen.has(path)) [kind, why] = many.force ? ['', ''] : earlier;
-  const partly = kind === 'before' && !line.complete;  // exported earlier, with something missing
+  const partly = kind === 'before' && !line.complete || kind === 'same' && why;  // exported earlier, with something missing
   at.state.className = 'state ' + (partly ? 'incomplete' : {before: 'done', same: 'done'}[kind] || kind);
   at.state.replaceChildren(...(kind ? [el('i', {'aria-hidden': 'true'}, partly ? '!' : STATES[kind][0]), STATES[kind][1]] : earlier && many.force && !line ? ['will be replaced'] : []));
   at.why.textContent = why;
@@ -1122,9 +1133,7 @@ function refreshSeveral() {
   const many = app.several, bags = many.found.bags, chosen = bags.filter(b => many.chosen.has(b.path));
   if (!$('go') || !$('bags')) return;
   $('chosen').textContent = chosen.length + ' of ' + plural(bags.length, 'bag') + ' chosen';
-  const shown = shownBags(), ticked = shown.filter(b => many.chosen.has(b.path)).length;
-  $('all').checked = ticked > 0 && ticked === shown.length;
-  $('all').indeterminate = ticked > 0 && ticked < shown.length;
+  tickAll();
   if ($('pick').hidden && app.place.on) requestAnimationFrame(() => { if ($('target')) $('target').scrollLeft = 1e5; });  // the end of the path says more than its start
   $('pick').hidden = !app.place.on;
   const example = ((chosen[0] || bags[0]).title.replace(/\.db3(\.zstd?)?$/, '') + '_export');

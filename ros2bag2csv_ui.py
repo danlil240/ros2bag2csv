@@ -314,13 +314,13 @@ class Session:
     # Opening and repairing
 
     def open(self, text):
-        """Opens a bag. A folder that only has bags in its subfolders gives a list of them, as find() does."""
+        """Opens a bag. A folder that is no bag itself but has some in its subfolders gives a list of them, as find() does."""
         path = Path(os.path.abspath(str(core.typed_path(text))))
-        if path.is_dir() and not databases(path):
+        if path.is_dir() and not core.is_bag_folder(path, [n for n in os.listdir(str(path)) if re.search(r'\.db3(\.zstd?)?$', n)]):
             found = core.find_bags(path)
-            if found.bags:
+            if any(b.path.is_dir() or b.path.parent != path for b in found.bags):
                 return self._list(found)
-            if (found.unsupported or found.unreadable) and not list(path.glob('*.mcap')):
+            if not found.bags and (found.unsupported or found.unreadable) and not list(path.glob('*.mcap')):
                 raise BagError(core.nothing_found(found))
         bag = core.Bag(path)
         old = self.__dict__.copy()
@@ -748,8 +748,8 @@ class Session:
     @staticmethod
     def earlier(plan, choices, *_):
         """What is in the folders for the exports already: {path of the bag: (kind, why)}"""
-        seen = {str(b.path): core.earlier_export(out, b, choices)[:2] for b, out in plan}
-        return {path: e for path, e in seen.items() if e[0]}
+        seen = {str(b.path): core.earlier_export(out, b, choices) for b, out in plan}
+        return {path: (kind, why or ' '.join(core.shortcomings(report) if report else ())) for path, (kind, why, report) in seen.items() if kind}
 
     def export_batch(self, plan, choices, force, folder, command):
         """Exports many bags. The result grows while this runs, so that it is there after Stop too."""

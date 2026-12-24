@@ -67,7 +67,7 @@ sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
 
 ## Many bags at once
 
-Go to a folder on the start page and press "Export all bags in this folder", or drop the folder on the window. You see a list of all bags in it and in its subfolders. Untick those you do not want, choose the format, and export. Every topic of each bag is exported in full.
+Go to a folder on the start page and press "Export all bags in this folder", or drop a folder with bags in its subfolders on the window. You see a list of all bags in it and in its subfolders. Untick those you do not want, choose the format, and export. Every topic of each bag is exported in full.
 
 | Where to | `field_day/monday/run_1` goes to |
 |---|---|

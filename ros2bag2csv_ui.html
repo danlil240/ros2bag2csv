@@ -104,6 +104,25 @@ main { max-width: 1560px; margin: 0 auto; padding: 20px 20px 96px; }
 .recent { margin-top: 20px; }
 .recent h2 { margin-bottom: 6px; }
 
+.below { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 12px; }
+
+/* Many bags */
+.bagrow { display: grid; grid-template-columns: 16px minmax(0, 1fr) 150px 76px 130px; column-gap: 14px; align-items: center; min-height: 46px; padding: 6px 16px 6px 14px; border-bottom: 1px solid var(--line); }
+.bagrow:last-child { border-bottom: 0; }
+.bagrow.names { position: sticky; top: 0; z-index: 4; min-height: 38px; background: var(--surface); font-size: 12.5px; color: var(--ink-2); }
+.bagrow .open { display: block; max-width: 100%; padding: 0; border: 0; background: none; font: 500 13px/1.35 var(--mono); text-align: left; overflow-wrap: anywhere; }
+.bagrow .open:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+.bagrow .why { color: var(--ink-2); overflow-wrap: anywhere; margin-top: 2px; }
+.bagrow .r { text-align: right; font-variant-numeric: tabular-nums; }
+.bagrow.off .open, .bagrow.off .r { color: var(--ink-3); }
+.state { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.state i { flex: none; width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; font: 700 11px/1 var(--sans); color: #14181f; background: var(--line-strong); }
+.state.done i { background: var(--good); color: #fff; }
+.state.incomplete i, .state.taken i { background: var(--warn); }
+.state.failed i { background: var(--bad); color: #fff; }
+.state.now { font-weight: 600; }
+.state.now i { background: var(--data); }
+
 /* Bag */
 .head { display: flex; gap: 20px; align-items: flex-end; justify-content: space-between; margin-bottom: 16px; flex-wrap: wrap; }
 .facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 5px; color: var(--ink-2); }
@@ -188,7 +207,8 @@ details > summary:hover { color: var(--ink); }
   align-items: center; padding: 12px 14px 12px 16px; border-radius: 10px; background: var(--raised); border: 1px solid var(--line-strong); box-shadow: var(--shadow-high); }
 .job .button { grid-row: 1 / 3; grid-column: 2; }
 .job .line { display: flex; justify-content: space-between; gap: 12px; }
-.job .line b { font-weight: 600; }
+.job .line b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job .line span { white-space: nowrap; }
 .meter { height: 6px; border-radius: 3px; background: var(--data-soft); overflow: hidden; }
 .meter i { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--data); transition: width .2s linear; }
 .meter.open-end i { width: 30%; animation: slide 1.3s ease-in-out infinite alternate; }
@@ -250,6 +270,10 @@ dialog.drawer { width: min(880px, 96vw); max-width: none; height: 100dvh; max-he
   .entry { grid-template-columns: 20px minmax(0, 1fr) auto; }
   .entry .side:last-child { display: none; }
   .tools { flex-wrap: wrap; }
+  .bagrow { grid-template-columns: 16px minmax(0, 1fr) 76px; column-gap: 10px; padding: 7px 12px 7px 10px; }
+  .bagrow > :nth-child(3) { grid-column: 2; grid-row: 2; }
+  .bagrow > :nth-child(4) { grid-column: 3; grid-row: 1; }
+  .bagrow > :nth-child(5), .bagrow.names > :nth-child(3) { display: none; }
   .drawer .hd, .drawer .stage, .drawer .body { padding-left: 12px; padding-right: 12px; }
   .scrub { grid-template-columns: auto minmax(0, 1fr) auto; }
   .scrub .when { grid-column: 1 / -1; text-align: center; }
@@ -371,17 +395,18 @@ function gone() {
 }
 
 // ---------- Running work: one bar at the bottom ----------
-const NAMES = {open: 'Opening the bag', export: 'Exporting', check: 'Checking every message', recover: 'Writing the repaired bag', metadata: 'Rebuilding metadata.yaml',
+const NAMES = {open: 'Opening the bag', find: 'Looking for bags', export: 'Exporting', batch: 'Exporting', check: 'Checking every message', recover: 'Writing the repaired bag', metadata: 'Rebuilding metadata.yaml',
   definitions: 'Reading the definitions', names: 'Saving the names'};
 let watching = 0, busy = false;
 
 function setBusy(on) {
   busy = on;
   document.querySelectorAll('[data-idle]').forEach(b => { b.disabled = on; });
-  if (!on && app.bag) refreshForm();
+  if (!on) refreshForm();
 }
 
-function watch(job) {  // resolves with the finished job
+function watch(each) {  // resolves with the finished job. each(job) is called while it runs
+  let job, bagNumber = 0, within = 0;
   setBusy(true);
   const label = el('b'), amount = el('span', {class: 'dim num small'}), bar = el('i'), meter = el('div', {class: 'meter', role: 'progressbar'}, bar);
   const stop = el('button', {class: 'button', onclick: () => { stop.disabled = true; stop.textContent = 'Stopping'; post('stop').catch(() => {}); }}, 'Stop');
@@ -403,14 +428,22 @@ function watch(job) {  // resolves with the finished job
         box.replaceChildren(el('div', {class: 'line'}, label, amount), meter, stop);
         box.hidden = false;
       }
-      label.textContent = job.label && job.label !== 'Exporting' ? NAMES[job.kind] + ': ' + job.label.toLowerCase() : NAMES[job.kind];
-      const share = job.total ? job.done / job.total : 0;
-      meter.classList.toggle('open-end', !job.total);
-      if (job.total) {
+      if (each) each(job);
+      const many = job.step;
+      label.textContent = many ? 'Bag ' + many.number + ' of ' + many.count + ': ' + many.title
+        : job.label && ![NAMES[job.kind], 'Exporting'].includes(job.label) ? NAMES[job.kind] + ': ' + job.label.toLowerCase() : NAMES[job.kind];
+      let share = job.total ? job.done / job.total : 0;
+      if (many) {  // one bar for all bags. A bag is read more than once, and only the last time counts
+        within = Math.max(many.number === bagNumber ? within : 0, job.label === 'Exporting' ? share : 0);
+        bagNumber = many.number;
+        share = many.all ? (many.before + many.size * within) / many.all : 0;
+      }
+      meter.classList.toggle('open-end', !job.total && !many);
+      if (job.total || many) {
         bar.style.width = share * 100 + '%';
         meter.setAttribute('aria-valuenow', Math.round(share * 100));
       }
-      amount.textContent = job.total ? count(job.done) + ' of ' + count(job.total) + ' ' + job.unit : job.seconds > 2 ? duration(job.seconds) : '';
+      amount.textContent = many ? Math.floor(share * 100) + '%' : job.total ? count(job.done) + ' of ' + count(job.total) + ' ' + job.unit : job.seconds > 2 ? duration(job.seconds) : '';
       watching = setTimeout(step, 150);
     };
     step();
@@ -430,7 +463,7 @@ async function run(what, body, place) {  // starts work and waits for it. Return
 }
 function tellEnd(job, place) {  // says why work did not finish
   if (job.state === 'failed') tell('bad', job.error, job.taken && [el('button', {class: 'button', 'data-idle': true, onclick: () => startExport(true)}, 'Replace files')], place);
-  if (job.state === 'stopped') tell('', job.kind === 'export' ? 'The export was stopped. Unfinished files in the folder end in .part.' : 'Stopped.', null, place);
+  if (job.state === 'stopped') tell('', job.kind === 'batch' ? 'The export was stopped. ' + (app.several.force ? 'With "Replace earlier exports" ticked, the next one starts from the first bag again.' : 'Export again to go on with the rest.') : job.kind === 'export' ? 'The export was stopped. Unfinished files in the folder end in .part.' : 'Stopped.', null, place);
 }
 
 // ---------- Notices ----------
@@ -467,9 +500,14 @@ const commandBox = text => el('div', {class: 'command'}, el('div', {class: 'text
 // ---------- Choosing files and folders ----------
 function folderList(onbag, onfolder) {  // a panel that shows one folder at a time
   const crumbs = el('div', {class: 'crumbs'}), entries = el('div', {class: 'entries'}), panel = el('div', {class: 'panel'}, crumbs, entries);
-  panel.go = async path => {
+  panel.go = async (path, near) => {  // near: if the folder does not exist, the closest one above it is fine
     let got;
-    try { got = await get('folder', path ? {path} : null); } catch (e) { tell('bad', e.message); return; }
+    try { got = await get('folder', path ? {path} : null); } catch (e) {
+      const above = near && path.replace(/[\\/][^\\/]*[\\/]?$/, '');
+      if (above && above !== path) return panel.go(above, true);
+      tell('bad', e.message);
+      return;
+    }
     panel.path = got.path;
     const cut = got.path.includes('\\') ? '\\' : '/';
     const parts = got.path.split(cut).filter(Boolean), absolute = got.path.startsWith(cut);
@@ -522,7 +560,7 @@ async function askFolder(title, text, start, ok, keepName) {  // resolves with a
       el('div', {}, el('h2', {}, title), text ? el('p', {class: 'dim'}, text) : null), el('div', {class: 'told-here'}), input, list,
       el('div', {class: 'end'}, el('button', {type: 'button', class: 'button', onclick: () => d.close()}, 'Cancel'), el('button', {class: 'button main'}, ok))));
     d.addEventListener('close', () => resolve(answer));
-    list.go(name ? start.slice(0, -name.length) : start || app.folder);
+    list.go(name ? start.slice(0, -name.length) : start || app.folder, true);
     input.focus();
   });
 }
@@ -538,7 +576,7 @@ const recent = {
 };
 
 function showStart(folder) {
-  app.bag = null;
+  app.bag = app.several = null;
   if (host) host.postMessage({what: 'bag'});
   document.title = 'ros2bag2csv';
   $('path').textContent = '';
@@ -550,6 +588,8 @@ function showStart(folder) {
     el('div', {class: 'notices'}), el('h1', {}, 'Open a bag'), el('p', {class: 'dim'}, host ? 'Choose one below, or drop it on this window. ' : '', 'Recordings are never changed. Damaged bags are repaired in a temporary copy.'),
     el('form', {onsubmit: e => { e.preventDefault(); if (input.value.trim()) openBag(input.value); }}, input, el('button', {class: 'button main', 'data-idle': true}, 'Open')),
     list,
+    el('div', {class: 'below'}, el('button', {class: 'button', id: 'find', 'data-idle': true, onclick: () => findBags(list.path)}, 'Export all bags in this folder'),
+      el('span', {class: 'dim small'}, 'Also those in its subfolders. You see the list first.')),
     known.length ? el('div', {class: 'recent'}, el('h2', {}, 'Opened before'), known.map(p => el('button', {class: 'entry bag', onclick: () => openBag(p)}, icon('bag'), el('span', {class: 'name mono'}, p), el('span'), el('span')))) : null));
   list.go(folder);
   input.focus();
@@ -557,28 +597,76 @@ function showStart(folder) {
 
 async function openBag(path) {
   if (busy) return;
-  if (await run('open', {path})) {
-    app.bag = await get('bag');
-    recent.add(app.bag.path);
-    showBag(true);
+  const job = await run('open', {path});
+  if (job) await opened(job);
+}
+async function findBags(path) {
+  if (busy) return;
+  const job = await run('find', {path});
+  if (job) await opened(job);
+}
+async function opened(job) {  // shows the bag, or the list of bags if it was a folder with several
+  app.place = await readPlace();
+  if (job.result && job.result.found) { showSeveral(job.result.found); return; }
+  app.bag = await getBag();
+  recent.add(app.bag.path);
+  showBag(true);
+}
+
+// ---------- Where exports go: next to the bag, or into one folder. Remembered for the next bags. ----------
+async function readPlace() {
+  let kept = null;
+  try { kept = host ? await host.postMessage({what: 'target'}) : JSON.parse(localStorage.getItem('target')); } catch (e) { /* nothing is remembered */ }
+  const folder = kept && typeof kept.folder === 'string' && kept.folder;
+  return {on: !!(folder && kept.on), folder: folder || app.home.replace(/[\\/]$/, '') + (app.home.includes('\\') ? '\\' : '/') + 'ros2bag2csv_exports'};
+}
+function keepPlace() {
+  if (host) { host.postMessage({what: 'target', target: app.place}); return; }
+  try { localStorage.setItem('target', JSON.stringify(app.place)); } catch (e) { /* private window */ }
+}
+const getBag = () => get('bag', app.place.on ? {target: app.place.folder} : null);
+
+function placeField(input, choose) {
+  const at = (on, text) => el('label', {}, el('input', {type: 'radio', name: 'place', value: on ? 'folder' : 'bag', checked: app.place.on === on, onchange: () => setPlace({on})}), text);
+  return el('div', {class: 'field'}, el('span', {class: 'label', id: 'l-place'}, 'Where to'),
+    el('div', {class: 'choice', role: 'radiogroup', 'aria-labelledby': 'l-place'}, at(false, app.several ? 'Next to each bag' : 'Next to the bag'), at(true, 'In one folder')),
+    el('div', {class: 'pick', id: 'pick'}, input, el('button', {type: 'button', class: 'icon', 'aria-label': 'Choose the folder', title: 'Choose the folder', onclick: choose}, icon('folder'))),
+    el('p', {class: 'dim small', id: 'where'}));
+}
+async function setPlace(change) {
+  const place = Object.assign(app.place, change);
+  keepPlace();
+  document.querySelectorAll('[name=place]').forEach(r => { r.checked = (r.value === 'folder') === place.on; });
+  if (app.several) {
+    $('target').value = place.folder;
+    $('target').scrollLeft = 1e5;
+  } else {
+    const {on, folder} = place;
+    const {out} = await getBag();
+    if (!app.bag || on !== app.place.on || folder !== app.place.folder) return;  // changed again in the meantime
+    Object.assign(app, {out, outEdited: false});
+    $('out').value = out;
+    $('out').scrollLeft = 1e5;
   }
+  refreshForm();
 }
 
 // ---------- The bag ----------
-const app = {bag: null, chosen: new Set(), sort: 'name', down: false, filter: '', from: '', to: '', activity: null};
+const app = {bag: null, several: null, place: {on: false, folder: ''}, home: '', chosen: new Set(), sort: 'name', down: false, filter: '', from: '', to: '', activity: null};
 const span = () => app.bag.seconds;
 const topicKey = t => t.name + ' ' + t.type;
 const unknown = t => ['unknown', 'guessed', 'partly guessed'].includes(t.source);
 
 async function refreshBag() {
   const count = app.bag.messages, before = new Set(app.bag.topics.map(topicKey));
-  app.bag = await get('bag');
+  app.bag = await getBag();
   const same = app.bag.messages === count && app.bag.topics.every(t => before.has(topicKey(t)));
   showBag(!same);
 }
 
 function showBag(fresh) {
   const bag = app.bag;
+  app.several = null;
   if (fresh) {
     app.chosen = new Set(bag.topics.filter(t => t.messages).map(topicKey));
     Object.assign(app, {from: '', to: '', activity: null, filter: '', out: bag.out, outEdited: false, result: null});
@@ -792,44 +880,56 @@ function tip(x, y, strong, ...lines) {
 function hideTip() { $('tip').hidden = true; document.body.append($('tip')); }
 
 // ---------- Export ----------
+Object.assign(app, {format: 'csv', binary: 'files', guess: true, arrays: '32'});
+const FIELDS = {  // the same for one bag and for many
+  format() {
+    const radio = (value, text) => el('label', {}, el('input', {type: 'radio', name: 'format', value, checked: app.format === value, onchange: () => { app.format = value; refreshForm(); }}), text);
+    return el('div', {class: 'field'}, el('span', {class: 'label', id: 'l-format'}, 'Format'),
+      el('div', {class: 'choice', role: 'radiogroup', 'aria-labelledby': 'l-format'}, radio('csv', 'CSV'), radio('jsonl', 'JSON Lines'), radio('both', 'Both')));
+  },
+  binary: () => el('div', {class: 'field', id: 'f-binary'}, el('label', {class: 'label', for: 'binary'}, 'Images, point clouds, binary data'),
+    el('select', {id: 'binary', onchange: e => { app.binary = e.target.value; refreshForm(); }},
+      [['files', 'Save as files'], ['skip', 'Leave out'], ['hex', 'Write as hex text (large)']].map(([v, text]) => el('option', {value: v, selected: app.binary === v}, text)))),
+  guess(link) {
+    const choice = (value, text) => el('label', {class: 'option'}, el('input', {type: 'radio', name: 'guess', checked: app.guess === value, onchange: () => { app.guess = value; refreshForm(); }}), text);
+    return el('div', {class: 'field', id: 'f-guess'}, el('span', {class: 'label'}, 'Types without a definition'), el('p', {class: 'dim small', id: 'which'}),
+      choice(true, 'Work out the layout from the data'), choice(false, 'Write raw bytes'), el('div', {}, link));
+  },
+  arrays: () => el('div', {class: 'field', style: 'margin-top:10px'}, el('label', {class: 'label', for: 'arrays'}, 'One column per element for arrays up to'),
+    el('input', {type: 'text', id: 'arrays', class: 'num', inputmode: 'numeric', value: app.arrays, oninput: e => { app.arrays = e.target.value.trim(); refreshCommand(); }}),
+    el('p', {class: 'dim small'}, 'Longer arrays go into one JSON cell.')),
+  go: () => el('div', {class: 'go'}, el('button', {class: 'button main', id: 'go', 'data-idle': true}, 'Export'), el('p', {class: 'dim small num', id: 'amount', 'aria-live': 'polite'})),
+};
+
 function exportForm() {
-  app.format = app.format || 'csv';
-  app.binary = app.binary || 'files';
-  app.guess = app.guess !== false;
-  app.arrays = app.arrays || '32';
-  const radio = (group, value, text) => el('label', {}, el('input', {type: 'radio', name: group, value, checked: app[group] === value, onchange: () => { app[group] = value; refreshForm(); }}), text);
   const time = (id, name, label) => el('input', {type: 'text', id, class: 'num', 'aria-label': label, value: app[name], oninput: e => { app[name] = e.target.value.trim(); drawRange(); refreshForm(); }});
   const out = el('input', {type: 'text', class: 'mono', id: 'out', 'aria-label': 'Folder for the export', spellcheck: 'false', value: app.out, oninput: e => { app.out = e.target.value; app.outEdited = true; refreshCommand(); }});
-  const choice = (value, text) => el('label', {class: 'option'}, el('input', {type: 'radio', name: 'guess', checked: app.guess === value, onchange: () => { app.guess = value; refreshForm(); }}), text);
+  const choose = async () => {
+    const path = await askFolder('Folder for the export', '', app.out, 'Use this folder', true);
+    if (!path || !$('out')) return;
+    const name = p => p.split(/[\\/]/).pop(), renamed = name(path) !== name(app.out);
+    await setPlace({on: true, folder: path.replace(/[\\/][^\\/]*$/, '') || '/'});
+    if (renamed) { Object.assign(app, {out: path, outEdited: true}); $('out').value = path; refreshCommand(); }
+  };
   return el('form', {class: 'panel form', onsubmit: e => { e.preventDefault(); startExport(false); }},
     el('h2', {}, 'Export'),
-    el('div', {class: 'field'}, el('span', {class: 'label', id: 'l-format'}, 'Format'),
-      el('div', {class: 'choice', role: 'radiogroup', 'aria-labelledby': 'l-format'}, radio('format', 'csv', 'CSV'), radio('format', 'jsonl', 'JSON Lines'), radio('format', 'both', 'Both'))),
+    FIELDS.format(),
     span() ? el('div', {class: 'field'}, el('div', {class: 'label'}, 'Time range', el('button', {type: 'button', class: 'link', id: 'whole', onclick: () => setRange(0, span())}, 'Use all')),
       el('div', {class: 'pair'}, time('from', 'from', 'Start time in seconds'), 'to', time('to', 'to', 'End time in seconds'), el('span', {class: 'dim'}, 's'))) : null,
-    el('div', {class: 'field', id: 'f-binary'}, el('label', {class: 'label', for: 'binary'}, 'Images, point clouds, binary data'),
-      el('select', {id: 'binary', onchange: e => { app.binary = e.target.value; refreshForm(); }},
-        [['files', 'Save as files'], ['skip', 'Leave out'], ['hex', 'Write as hex text (large)']].map(([v, text]) => el('option', {value: v, selected: app.binary === v}, text)))),
-    el('div', {class: 'field', id: 'f-guess'}, el('span', {class: 'label'}, 'Types without a definition'), el('p', {class: 'dim small', id: 'which'}),
-      choice(true, 'Work out the layout from the data'), choice(false, 'Write raw bytes'),
-      el('div', {}, el('button', {type: 'button', class: 'link', 'data-idle': true, onclick: addDefinitions}, 'Use my .msg files'))),
-    el('div', {class: 'field'}, el('label', {class: 'label', for: 'out'}, 'Folder'),
-      el('div', {class: 'pick'}, out, el('button', {type: 'button', class: 'icon', 'aria-label': 'Choose the folder', title: 'Choose the folder', onclick: async () => {
-        const path = await askFolder('Folder for the export', '', app.out, 'Use this folder', true);
-        if (path) { app.out = out.value = path; app.outEdited = true; refreshCommand(); }
-      }}, icon('folder')))),
-    el('details', {id: 'more', ontoggle: refreshCommand}, el('summary', {}, 'More options and command line'),
-      el('div', {class: 'field', style: 'margin-top:10px'}, el('label', {class: 'label', for: 'arrays'}, 'One column per element for arrays up to'),
-        el('input', {type: 'text', id: 'arrays', class: 'num', inputmode: 'numeric', value: app.arrays, oninput: e => { app.arrays = e.target.value.trim(); refreshCommand(); }}),
-        el('p', {class: 'dim small'}, 'Longer arrays go into one JSON cell.')),
-      el('div', {id: 'command'})),
-    el('div', {class: 'go'}, el('button', {class: 'button main', id: 'go', 'data-idle': true}, 'Export'), el('p', {class: 'dim small num', id: 'amount', 'aria-live': 'polite'})));
+    FIELDS.binary(),
+    FIELDS.guess(el('button', {type: 'button', class: 'link', 'data-idle': true, onclick: addDefinitions}, 'Use my .msg files')),
+    placeField(out, choose),
+    el('details', {id: 'more', ontoggle: refreshCommand}, el('summary', {}, 'More options and command line'), FIELDS.arrays(), el('div', {id: 'command'})),
+    FIELDS.go());
 }
 
 const chosenTopics = () => app.bag.topics.filter(t => t.messages && app.chosen.has(topicKey(t)));
 
 function refreshForm() {
+  if (app.several) refreshSeveral();
   if (!app.bag || !$('go')) return;
+  $('where').textContent = 'Remembered for the next bags. Edit the path to change it for this export only.';
+  $('where').hidden = !app.place.on;
   const topics = chosenTopics(), now = range(), filled = app.bag.topics.filter(t => t.messages);
   $('chosen').textContent = topics.length + ' of ' + plural(filled.length, 'topic') + ' chosen';
   $('hint').textContent = span() ? 'Drag across the timeline to choose a time range' : '';
@@ -864,6 +964,7 @@ const settings = () => ({
 
 let commandTimer = 0;
 function refreshCommand() {
+  if (app.several) { refreshSeveral(); return; }
   clearTimeout(commandTimer);
   if (!$('more') || !$('more').open || busy) return;
   commandTimer = setTimeout(async () => {
@@ -883,7 +984,7 @@ async function startExport(force) {
   const job = await run('export', Object.assign(body, {force}));
   app.outEdited = app.outEdited && !job;
   const count = app.bag.messages;
-  app.bag = await get('bag');
+  app.bag = await getBag();
   app.result = job ? job.result : null;
   showBag(app.bag.messages !== count);
   if (job) showResult(app.result = job.result);
@@ -908,14 +1009,211 @@ function showResult(r) {
   $('result').scrollIntoView({block: 'nearest'});
 }
 
+const askDefinitions = () => askFolder('Use my .msg files', 'Choose the package, or a whole workspace. Files with .msg, .srv, .action and .idl are read.', app.folder, 'Read definitions');
 async function addDefinitions() {
-  const path = await askFolder('Use my .msg files', 'Choose the package, or a whole workspace. Files with .msg, .srv, .action and .idl are read.', app.folder, 'Read definitions');
+  const path = await askDefinitions();
   if (!path) return;
   const job = await run('definitions', {path});
   if (!job) return;
   await refreshBag();
   if (job.result.found.length) tell('good', 'Found ' + job.result.found.join(', '));
   if (job.result.missing.length) tell('warn', (job.result.found.length ? 'Still missing: ' : 'These files do not help: ') + job.result.missing.join('; '));
+}
+
+// ---------- Many bags ----------
+const STATES = {done: ['✓', 'done'], incomplete: ['!', 'incomplete'], failed: ['×', 'failed'], before: ['✓', 'already exported'], taken: ['!', 'not replaced'], nothing: ['–', 'left out'],
+  same: ['✓', 'already exported'], unfinished: ['', 'not finished'], now: ['', 'exporting']};
+
+function showSeveral(found) {
+  app.bag = null;
+  const many = app.several = {found, chosen: new Set(found.bags.map(b => b.path)), lines: {}, earlier: {}, now: '', msgs: [], force: false, filter: '', rows: {}};
+  const name = found.root.split(/[\\/]/).filter(Boolean).pop() || found.root;
+  if (host) host.postMessage({what: 'bag', name, path: found.root});
+  document.title = name + ' - ros2bag2csv';
+  $('path').textContent = $('path').title = found.root;
+  $('other').hidden = false;
+  const all = el('input', {type: 'checkbox', id: 'all', 'aria-label': 'Choose all shown bags', onchange: e => {
+    for (const b of shownBags()) many.chosen[e.target.checked ? 'add' : 'delete'](b.path);
+    drawBags(); refreshSeveral();
+  }});
+  const filter = el('input', {type: 'text', placeholder: 'Filter bags', 'aria-label': 'Filter bags', oninput: e => { many.filter = e.target.value; drawBags(); }});
+  $('main').replaceChildren(
+    el('div', {class: 'notices'}, found.left_out.map(line => notice('warn', line))),
+    el('div', {class: 'head'}, el('div', {}, el('h1', {}, name), el('div', {class: 'facts num'}, el('span', {}, plural(found.bags.length, 'bag')),
+      el('span', {}, size(found.bags.reduce((n, b) => n + b.size, 0))), el('span', {}, 'in this folder and its subfolders')))),
+    el('div', {class: 'work'}, el('section', {class: 'panel', 'aria-label': 'Bags'},
+      el('div', {class: 'tools'}, filter, el('span', {class: 'dim', id: 'chosen'})),
+      el('div', {class: 'bagrow names'}, all, el('span', {}, 'Bag'), el('span', {}, 'Export'), el('span', {class: 'r'}, 'Size'), el('span', {class: 'r'}, 'Last changed')),
+      el('div', {id: 'bags'})),
+    el('div', {class: 'side-column'}, el('div', {id: 'result'}), severalForm())));
+  drawBags();
+  refreshSeveral();
+}
+
+function shownBags() {
+  const words = app.several.filter.toLowerCase().split(/\s+/).filter(Boolean);
+  return app.several.found.bags.filter(b => words.every(w => b.title.toLowerCase().includes(w)));
+}
+
+function drawBags() {
+  const many = app.several, list = shownBags();
+  many.rows = {};
+  $('bags').replaceChildren(...list.map(b => {
+    const state = el('span', {class: 'state'}), why = el('p', {class: 'why small'});
+    const row = el('div', {class: 'bagrow'},
+      el('input', {type: 'checkbox', checked: many.chosen.has(b.path), 'aria-label': 'Export ' + b.title, onchange: e => {
+        many.chosen[e.target.checked ? 'add' : 'delete'](b.path);
+        paintBag(b.path); refreshSeveral();
+      }}),
+      el('div', {}, el('button', {type: 'button', class: 'open', title: 'Open this bag', onclick: () => host ? host.postMessage({what: 'open', path: b.path}) : openBag(b.path)}, b.title), why),
+      state, el('span', {class: 'r'}, size(b.size)),
+      el('span', {class: 'r dim small'}, new Date(b.changed * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})));
+    many.rows[b.path] = {row, state, why};
+    paintBag(b.path);
+    return row;
+  }), ...(list.length ? [] : [el('div', {class: 'empty'}, 'No bag matches the filter.')]));
+  tickAll();
+}
+function tickAll() {  // the box above the shown bags
+  const shown = shownBags(), ticked = shown.filter(b => app.several.chosen.has(b.path)).length;
+  $('all').checked = ticked > 0 && ticked === shown.length;
+  $('all').indeterminate = ticked > 0 && ticked < shown.length;
+}
+
+const ranWith = () => { const {bags, force, ...others} = severalSettings(); return JSON.stringify(others); };
+
+function paintBag(path) {  // what is known about the export of one bag
+  const many = app.several, at = many.rows[path], earlier = many.earlier[path];
+  if (!at) return;
+  const line = busy || !many.force && many.ran === ranWith() ? many.lines[path] : null;  // the last result is only true for its own settings
+  at.row.classList.toggle('off', !many.chosen.has(path));
+  let kind = '', why = '';
+  if (many.now === path) kind = 'now';
+  else if (line) [kind, why] = [line.state, line.notes.join(' ')];
+  else if (earlier && many.chosen.has(path)) [kind, why] = many.force ? ['', ''] : earlier;
+  const partly = kind === 'before' && !line.complete || kind === 'same' && why;  // exported earlier, with something missing
+  at.state.className = 'state ' + (partly ? 'incomplete' : {before: 'done', same: 'done'}[kind] || kind);
+  at.state.replaceChildren(...(kind ? [el('i', {'aria-hidden': 'true'}, partly ? '!' : STATES[kind][0]), STATES[kind][1]] : earlier && many.force && !line ? ['will be replaced'] : []));
+  at.why.textContent = why;
+  at.why.hidden = !why;
+}
+
+function severalForm() {
+  const many = app.several;
+  const target = el('input', {type: 'text', class: 'mono', id: 'target', 'aria-label': 'Folder for all exports', spellcheck: 'false', value: app.place.folder,
+    oninput: e => { app.place.folder = e.target.value; refreshSeveral(); }, onchange: () => { if (app.place.folder.trim()) keepPlace(); }});
+  const choose = async () => {
+    const path = await askFolder('Folder for all exports', '', app.place.folder, 'Use this folder');
+    if (path && $('target')) setPlace({on: true, folder: path});
+  };
+  const msgs = el('ul', {class: 'small mono', id: 'msgs', hidden: true});
+  const addMsgs = async () => {
+    const path = await askDefinitions();
+    if (!path) return;
+    if (!many.msgs.includes(path)) many.msgs.push(path);
+    const draw = () => {
+      msgs.hidden = !many.msgs.length;
+      msgs.replaceChildren(...many.msgs.map(m => el('li', {}, m, ' ', el('button', {type: 'button', class: 'link', onclick: () => { many.msgs = many.msgs.filter(o => o !== m); draw(); refreshSeveral(); }}, 'Remove'))));
+    };
+    draw();
+    refreshSeveral();
+  };
+  return el('form', {class: 'panel form', onsubmit: e => { e.preventDefault(); startSeveral(); }},
+    el('div', {}, el('h2', {}, 'Export'), el('p', {class: 'dim small'}, 'Every topic of each bag, in full. To choose topics or a time range, open one bag.')),
+    FIELDS.format(), placeField(target, choose), FIELDS.binary(),
+    el('label', {class: 'option', id: 'f-force'}, el('input', {type: 'checkbox', id: 'force', onchange: e => { many.force = e.target.checked; refreshSeveral(); }}), el('span', {id: 'force-text'}, 'Replace earlier exports')),
+    el('details', {id: 'more'}, el('summary', {}, 'More options and command line'), FIELDS.arrays(),
+      el('div', {style: 'margin-top:12px'}, FIELDS.guess(el('button', {type: 'button', class: 'link', 'data-idle': true, onclick: addMsgs}, 'Use my .msg files'))), msgs, el('div', {id: 'command'})),
+    FIELDS.go());
+}
+
+const severalSettings = () => ({
+  bags: [...app.several.chosen], target: app.place.on ? app.place.folder : null, formats: app.format === 'both' ? ['csv', 'jsonl'] : [app.format], binary: app.binary,
+  array_columns: /^\d+$/.test(app.arrays) ? Number(app.arrays) : app.arrays, guess: app.guess, msgs: app.several.msgs, force: app.several.force,
+});
+
+function refreshSeveral() {
+  const many = app.several, bags = many.found.bags, chosen = bags.filter(b => many.chosen.has(b.path));
+  if (!$('go') || !$('bags')) return;
+  Object.keys(many.rows).forEach(paintBag);
+  $('chosen').textContent = chosen.length + ' of ' + plural(bags.length, 'bag') + ' chosen';
+  tickAll();
+  if ($('pick').hidden && app.place.on) requestAnimationFrame(() => { if ($('target')) $('target').scrollLeft = 1e5; });  // the end of the path says more than its start
+  $('pick').hidden = !app.place.on;
+  const example = ((chosen[0] || bags[0]).title.replace(/\.db3(\.zstd?)?$/, '') + '_export');
+  $('where').textContent = app.place.on ? 'Subfolders are kept, for example ' + example : 'For example ' + example;
+  $('go').disabled = busy || !chosen.length;
+  $('go').textContent = chosen.length ? 'Export ' + plural(chosen.length, 'bag') : 'Export';
+  const seen = chosen.map(b => many.earlier[b.path]).filter(e => e && e[0] !== 'unfinished');
+  $('f-force').hidden = !seen.length && !many.force;
+  $('force-text').textContent = 'Replace earlier exports' + (seen.length ? ' (' + plural(seen.length, 'bag') + ')' : '');
+  $('amount').textContent = !chosen.length ? 'Choose at least one bag.' : seen.length && !many.force
+    ? (seen.length === chosen.length ? 'There is an export of each of them already.' : count(seen.length) + ' of them ' + (seen.length === 1 ? 'has' : 'have') + ' an export already.') : size(chosen.reduce((n, b) => n + b.size, 0));
+  clearTimeout(commandTimer);
+  if (busy || !chosen.length) return;
+  commandTimer = setTimeout(async () => {
+    let got = {earlier: {}}, box;
+    const asked = JSON.stringify(severalSettings());
+    try { got = await post('batch-command', JSON.parse(asked)); box = commandBox(got.command); } catch (e) { box = el('p', {class: 'dim small', style: 'margin-top:8px'}, e.message); }
+    if (app.several !== many || busy || JSON.stringify(severalSettings()) !== asked) return;
+    if ($('command')) $('command').replaceChildren(box);
+    const changed = JSON.stringify(many.earlier) !== JSON.stringify(got.earlier);
+    many.earlier = got.earlier;
+    Object.keys(many.rows).forEach(paintBag);
+    if (changed) refreshSeveral();
+  }, 200);
+}
+
+function follow(job) {  // the lines of the bags that are finished, and the one that runs
+  const many = app.several;
+  if (!many || job.kind !== 'batch') return;
+  const now = job.state === 'running' && job.step ? job.step.path : '', before = many.now;
+  many.now = now;
+  if (job.result) many.ran = JSON.stringify(job.result.settings);
+  for (const line of job.result ? job.result.bags : []) {
+    if (many.lines[line.path]) continue;
+    many.lines[line.path] = line;
+    paintBag(line.path);
+  }
+  if (now !== before) [before, now].forEach(paintBag);
+}
+
+async function startSeveral() {
+  if (busy) return;
+  const many = app.several;
+  document.querySelectorAll('.told').forEach(n => n.remove());
+  try {
+    await post('batch', severalSettings());
+  } catch (e) { tell('bad', e.message); return; }
+  many.lines = {};
+  $('result').replaceChildren();
+  Object.keys(many.rows).forEach(paintBag);
+  const job = await watch(follow).catch(() => null);
+  if (job) endSeveral(job);
+}
+
+function endSeveral(job) {
+  follow(job);
+  tellEnd(job);
+  if (job.state === 'done' && $('force')) $('force').checked = app.several.force = false;  // for this export only
+  refreshSeveral();
+  const r = job.result;
+  if (!r || !$('result')) return;
+  const of = (...kinds) => r.bags.filter(b => kinds.includes(b.state)).length, there = of('done', 'incomplete', 'before'), good = r.bags.length === r.count && r.bags.every(b => b.complete);
+  const notes = [
+    r.full && 'The disk is full, so ' + plural(r.count - r.bags.length, 'bag') + ' were not exported.',
+    of('failed') && plural(of('failed'), 'bag') + ' failed. The list says why.',
+    of('incomplete') && plural(of('incomplete'), 'export') + ' with something missing. The list says what.',
+    of('taken') && plural(of('taken'), 'bag') + ' not exported, because another export is in the way. Tick "Replace earlier exports" to replace it.',
+    of('before') && plural(of('before'), 'bag') + ' already exported earlier.'].filter(Boolean);
+  $('result').replaceChildren(el('section', {class: 'panel result', role: 'status'},
+    el('div', {class: 'title'}, el('h2', {}, (good ? '✓ ' : '') + 'Exported ' + there + ' of ' + plural(r.count, 'bag')),
+      el('button', {class: 'icon', 'aria-label': 'Dismiss', style: 'margin:-6px -8px 0 0', onclick: () => $('result').replaceChildren()}, icon('close'))),
+    el('div', {class: 'where mono'}, r.folder),
+    el('div', {class: 'bar-buttons'}, showButton(r.folder), el('button', {class: 'button', onclick: e => copy(r.folder, e.currentTarget)}, 'Copy path')),
+    notes.length ? el('ul', {class: 'small'}, notes.map(n => el('li', {}, n))) : null,
+    el('details', {}, el('summary', {}, 'The same as a command'), commandBox(r.command))));
+  $('result').scrollIntoView({block: 'nearest'});
 }
 
 // ---------- One topic ----------
@@ -1033,7 +1331,7 @@ async function showTopic(t) {
       }
       const job = await run('names', {...query, names}, said);
       if (!job) return;
-      app.bag = await get('bag');
+      app.bag = await getBag();
       showBag(false);
       await load({file: msg.file, id: msg.id, step: 'next'}, true);
       tell('good', 'Saved. The next export uses these names.');
@@ -1124,7 +1422,7 @@ async function showTopic(t) {
     sized.disconnect();
     hideTip();
     if (photo) URL.revokeObjectURL(photo);
-    if (view && unknown(t)) get('bag').then(b => { app.bag = b; showBag(false); }).catch(() => {});  // the layout is known now
+    if (view && unknown(t)) getBag().then(b => { app.bag = b; showBag(false); }).catch(() => {});  // the layout is known now
   });
   await load();
 }
@@ -1144,7 +1442,7 @@ $('theme').addEventListener('click', () => {
   theme(own);
   try { localStorage.setItem('theme', own); } catch (e) { /* private window */ }
 });
-$('other').addEventListener('click', () => { if (!busy) showStart(app.bag.path.replace(/[\\/][^\\/]*$/, '') || '/'); });
+$('other').addEventListener('click', () => { if (!busy) showStart(app.several ? app.several.found.root : app.bag.path.replace(/[\\/][^\\/]*$/, '') || '/'); });
 let resizing = 0;
 addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout(() => { if (app.bag) { drawRange(); $('out').scrollLeft = 1e5; } }, 100); });
 
@@ -1157,22 +1455,28 @@ addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout
     $('main').replaceChildren(el('div', {class: 'start'}, el('h1', {}, 'This address is not complete'), el('p', {class: 'dim'}, e.message)));
     return;
   }
-  Object.assign(app, {folder: given.folder || state.folder, can_show: state.can_show});
-  if (state.bag) { app.bag = state.bag; showBag(true); } else showStart(given.folder);
+  Object.assign(app, {folder: given.folder || state.folder, can_show: state.can_show, home: state.home});
+  app.place = await readPlace();
+  if (state.found) showSeveral(state.found);
+  else if (state.bag) { app.bag = await getBag(); showBag(true); } else showStart(given.folder);
   if (state.job && state.job.state === 'running') {
-    const job = await watch().catch(() => null);
+    const job = await watch(follow).catch(() => null);
     if (!job) return;
     const done = job.state === 'done';
-    if (state.bag || done) {
-      app.bag = await get('bag');
-      showBag(job.kind === 'open' || !state.bag || app.bag.messages !== state.bag.messages);
-      if (done && job.kind === 'open') recent.add(app.bag.path);
+    if (job.kind === 'batch') { endSeveral(job); return; }
+    if (done && ['open', 'find'].includes(job.kind)) { await opened(job); return; }
+    if (state.bag && !state.found) {
+      app.bag = await getBag();
+      showBag(app.bag.messages !== state.bag.messages);
       if (done && job.kind === 'export') showResult(app.result = job.result);
     }
     tellEnd(job);
+  } else if (state.found) {
+    if (state.job.kind === 'batch') endSeveral(state.job);
+    else if (state.job.state === 'failed') tell('bad', state.job.error);
   } else if (state.bag) {
     recent.add(state.bag.path);
-  } else if (!state.bag && state.job && state.job.state === 'failed') {
+  } else if (state.job && state.job.state === 'failed') {
     tell('bad', state.job.error);
   }
 })();

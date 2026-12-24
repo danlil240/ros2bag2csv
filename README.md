@@ -32,6 +32,7 @@ It installs for your user only:
 | `ros2bag2csv browser` | Opens the page in the browser. |
 | `ros2bag2csv guided` | Asks what to do, in the terminal. |
 | `ros2bag2csv export my_run` | Runs one of the [commands](#commands) below. |
+| `ros2bag2csv export --all field_day` | Exports every bag in a folder and its subfolders. |
 
 The files are copied to `~/.local/share/ros2bag2csv/app`, so you can move or delete the project folder afterwards. To update, run `git pull` and `install.sh` again. `install.sh --uninstall` removes everything.
 
@@ -55,13 +56,36 @@ What you can do in the window:
 - **Messages:** click a topic to step through its messages, see images and plot any number over time.
 - **Damaged bags:** they are repaired in a temporary copy when you open them, and the window says what was lost. "Save the repaired bag" writes a clean copy that ROS 2 can play.
 - **Custom types:** if a layout had to be guessed, click the topic and choose "Name the fields". The names are stored as `.msg` files in `<bag>_definitions` next to the bag, and they are used again the next time. In the terminal, pass that folder with `--msgs`.
-- **Export:** the window shows the same export as a command, for scripts.
+- **Export:** choose "Next to the bag" (the default) or "In one folder". The app remembers the folder for the next bags. The window also shows the same export as a command, for scripts.
+- **Many bags:** see [below](#many-bags-at-once).
 
 The app uses GTK 3 and WebKitGTK, which Ubuntu's desktop often has already. If something is missing, the app says so. On Ubuntu and Debian this installs it:
 
 ```bash
 sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
 ```
+
+## Many bags at once
+
+Go to a folder on the start page and press "Export all bags in this folder", or drop a folder with bags in its subfolders on the window. You see a list of all bags in it and in its subfolders. Untick those you do not want, choose the format, and export. Every topic of each bag is exported in full.
+
+| Where to | `field_day/monday/run_1` goes to |
+|---|---|
+| Next to each bag | `field_day/monday/run_1_export` |
+| In one folder | `<folder>/monday/run_1_export` |
+
+- A bag that fails does not stop the rest. The list says for each bag whether its export is done, incomplete or failed, and why.
+- Bags that already have the same export are skipped, so after Stop just export again. For new recordings, open the folder again first. An export with other settings stays as it is, unless you tick "Replace earlier exports".
+- The export of another bag with the same name is never replaced. The new one goes to `run_1_export_2`.
+- Names you gave to the fields of a guessed type are used if their folder `<bag>_definitions` is next to the bag.
+
+The same works in the browser page and in the terminal:
+
+```bash
+python3 ros2bag2csv.py export --all field_day -o csv --without "monday/test_*"
+```
+
+Without `-o`, each export goes next to its bag. All other options of `export` work too. A topic given with `-t` only has to be in some of the bags.
 
 ## In the browser
 
@@ -113,6 +137,7 @@ What do you want to do?
 |---|---|
 | `ros2bag2csv.py info BAG` | Topics, times, health. `--check` reads every message. |
 | `ros2bag2csv.py export BAG` | One CSV per topic in `<bag>_export`. |
+| `ros2bag2csv.py export --all FOLDER` | The same for [every bag](#many-bags-at-once) in a folder and its subfolders. |
 | `ros2bag2csv.py recover BAG` | Writes a clean copy of a damaged bag to `<bag>_recovered`, with `metadata.yaml`. |
 | `ros2bag2csv.py metadata BAG` | Rebuilds `metadata.yaml` in the bag folder. A wrong old one is kept as `.bak`. |
 
@@ -133,7 +158,7 @@ python3 ros2bag2csv.py export my_run -f jsonl --binary skip -o out
 - `<topic>.csv`: the time in the bag in three forms, then one column per field (`pose.position.x`). Arrays of up to 32 elements get one column per element, longer ones one JSON cell (`--array-columns` changes that).
 - `<topic>.jsonl`: one JSON object per message, with the nested structure.
 - A folder per topic for binary data: images as `.png` or `.jpg`, point clouds as `.pcd`, everything else as `.bin`. The table holds the file name.
-- `export_report.json`: how many messages of each topic were written, and where each layout came from.
+- `export_report.json`: how many messages of each topic were written, where each layout came from, and the settings of the export. It is written last, so a folder without it is not complete.
 - `undecoded_messages.csv`: only if messages did not match their type. Their raw bytes are kept here.
 - `message_definitions/`: only if a layout was guessed.
 
@@ -182,7 +207,7 @@ The `.db3` format has no checksums. Garbage inside the bytes of a message cannot
 |---|---|
 | 0 | done, complete |
 | 1 | error, nothing useful was written |
-| 3 | done, but something is missing: lost messages, a repaired file, or raw bytes where no layout was found |
+| 3 | done, but something is missing: lost messages, a repaired file, raw bytes where no layout was found, or with `--all` a bag that was not exported |
 | 130 | stopped with Ctrl-C; unfinished files end in `.part` |
 
 ## Not supported

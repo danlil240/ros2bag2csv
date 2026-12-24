@@ -35,17 +35,26 @@ The `ros2bag2csv` command inspects, exports and repairs ROS 2 `.db3` bags. It ne
 
 4. Check the exit code and `out/export_report.json` before you use the data.
 
+For a folder with many bags, use one command instead of a loop:
+
+```bash
+ros2bag2csv export --all FOLDER -o out
+```
+
+It finds every bag in the folder and its subfolders and writes each to `out/<subfolder>/<bag>_export`. Without `-o`, each export goes next to its bag. The table at the end has a line for each bag: `done`, `incomplete`, `failed`, `done before` (skipped, the same export is there), `not replaced` (another export is there, see `--force`) or `left out` (none of the topics of `-t`). Run it again after an interruption: finished bags are skipped. The options below work for all bags.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | complete |
 | 1 | error, nothing useful written; the message says why |
-| 3 | `info`: the bag is damaged. Other commands: written, but something is missing (lost messages, a repaired file, or raw bytes). Tell the user what |
+| 3 | `info`: the bag is damaged. Other commands: written, but something is missing (lost messages, a repaired file, raw bytes, or with `--all` a bag that was not exported). Tell the user what |
 
 ## Export options
 
 | Option | Effect |
 |---|---|
 | `-o DIR` | output folder; the default is `<bag>_export` in the current folder. A folder with files in it is refused unless you add `--force` |
+| `--all`, `--without BAG ...` | every bag below a folder; leave some out, by path or pattern: `"monday/test_*"` |
 | `-t TOPIC ...` / `-x TOPIC ...` | only these topics / all but these. Quote patterns: `"/camera/*"` |
 | `--start T`, `--end T` | seconds from the start of the bag, Unix time, or `2024-05-31T14:00:00`. Both ends are included |
 | `-f csv\|jsonl\|both` | JSON Lines keeps the nested structure |

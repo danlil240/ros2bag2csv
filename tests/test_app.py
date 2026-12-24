@@ -354,6 +354,40 @@ def test_a_bag_of_the_list_opens_in_a_window_of_its_own(app, tmp_path):
     assert window.header.get_title() == 'monday'
 
 
+def test_a_bag_opens_from_a_list_that_was_made_from_its_own_folder(app, tmp_path):
+    path = bag(tmp_path / 'field', 'run_1')
+    folder = path if path.is_dir() else path.parent
+    window = app.start()
+    app.see("!!document.getElementById('find')")
+    window.server.session.start('find', window.server.session.find, str(folder))
+    app.until(lambda: window.server.session.job.state == 'done')
+    window.path = str(folder)
+    app.app.open_paths([str(window.server.session.found.bags[0].path)])
+    app.until(lambda: len(app.app.get_windows()) == 2)
+
+
+def test_the_lines_belong_to_the_settings_of_the_export(app, tmp_path):
+    root = field(tmp_path)
+    (root / 'broken.db3').unlink()
+    app.start(root)
+    app.see("document.querySelectorAll('#bags .bagrow').length === 2 && !document.getElementById('go').disabled")
+    press(app, "document.getElementById('go')")
+    app.see("document.querySelector('.result')?.innerText.includes('Exported 2 of 2 bags')")
+    both = ROWS + ".every(r => r[1].endsWith('%s'))"
+    assert app.js(both % 'done')
+    press(app, "document.querySelector('[name=format][value=jsonl]')")
+    app.see(both % 'not replaced')
+    press(app, "document.querySelector('[name=format][value=csv]')")
+    app.see(both % 'done')
+    app.see("!document.getElementById('f-force').hidden")
+    press(app, "document.getElementById('force')")
+    app.see(both % 'will be replaced')
+    press(app, "document.getElementById('force')")
+    press(app, "document.querySelector('[name=place][value=folder]')")
+    app.js("(() => { const i = document.getElementById('target'); i.value = '%s'; i.dispatchEvent(new Event('input')); })()" % (tmp_path / 'elsewhere'))
+    app.see(ROWS + ".every(r => r[1] === '')")
+
+
 def test_the_filter_limits_what_the_box_for_all_changes(app, tmp_path):
     app.start(field(tmp_path))
     app.see("document.querySelectorAll('#bags .bagrow').length === 3")

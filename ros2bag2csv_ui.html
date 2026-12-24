@@ -1080,9 +1080,12 @@ function tickAll() {  // the box above the shown bags
   $('all').indeterminate = ticked > 0 && ticked < shown.length;
 }
 
+const ranWith = () => { const {bags, force, ...others} = severalSettings(); return JSON.stringify(others); };
+
 function paintBag(path) {  // what is known about the export of one bag
-  const many = app.several, at = many.rows[path], line = many.lines[path], earlier = many.earlier[path];
+  const many = app.several, at = many.rows[path], earlier = many.earlier[path];
   if (!at) return;
+  const line = busy || !many.force && many.ran === ranWith() ? many.lines[path] : null;  // the last result is only true for its own settings
   at.row.classList.toggle('off', !many.chosen.has(path));
   let kind = '', why = '';
   if (many.now === path) kind = 'now';
@@ -1132,6 +1135,7 @@ const severalSettings = () => ({
 function refreshSeveral() {
   const many = app.several, bags = many.found.bags, chosen = bags.filter(b => many.chosen.has(b.path));
   if (!$('go') || !$('bags')) return;
+  Object.keys(many.rows).forEach(paintBag);
   $('chosen').textContent = chosen.length + ' of ' + plural(bags.length, 'bag') + ' chosen';
   tickAll();
   if ($('pick').hidden && app.place.on) requestAnimationFrame(() => { if ($('target')) $('target').scrollLeft = 1e5; });  // the end of the path says more than its start
@@ -1165,6 +1169,7 @@ function follow(job) {  // the lines of the bags that are finished, and the one 
   if (!many || job.kind !== 'batch') return;
   const now = job.state === 'running' && job.step ? job.step.path : '', before = many.now;
   many.now = now;
+  if (job.result) many.ran = JSON.stringify(job.result.settings);
   for (const line of job.result ? job.result.bags : []) {
     if (many.lines[line.path]) continue;
     many.lines[line.path] = line;

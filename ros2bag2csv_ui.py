@@ -252,6 +252,7 @@ class Session:
         self.job = None
         self.bag = self.path = self.library = self.overview = None
         self.msgs, self.known, self.views, self.guesses = [], {}, {}, {}
+        self.digests = {}                  # of the definitions in use, as they were when they were read
         self.checked = False
         self.written = set()               # folders this program wrote
         self.found = None                  # the bags below a folder, if the page shows them
@@ -335,7 +336,7 @@ class Session:
                 self._use([])
         except BaseException:
             bag.close()
-            for name in ('bag', 'path', 'checked', 'msgs', 'known', 'views', 'guesses', 'library'):
+            for name in ('bag', 'path', 'checked', 'msgs', 'known', 'views', 'guesses', 'library', 'digests'):
                 setattr(self, name, old[name])
             raise
         self.found = None
@@ -344,9 +345,10 @@ class Session:
 
     def _use(self, msgs):
         """Takes these folders with definitions, and finds out which types are known."""
+        digests = {os.path.abspath(m): core.definitions_digest(m) for m in msgs}
         library = core.Library(msgs, self.bag.definitions())
         library.guesses = self.guesses
-        self.library, self.msgs, self.views = library, msgs, {}
+        self.library, self.msgs, self.views, self.digests = library, msgs, {}, digests
         self.known = self._reading(lambda: {t.key: core.resolve(self.bag, t, library, guess=False) for t in self.bag.topics.values() if t.count})
 
     def _reading(self, work):
@@ -678,6 +680,7 @@ class Session:
         words = ['python3', str(Path(core.__file__).resolve()), 'export', str(self.path), '-o', out]
         chosen, others = {t.name for t in topics}, [t.name for t in bag.topics.values() if t.count and t not in topics]
         choices = core.Choices(formats, None, None, start or None, end or None, binary, array_columns, bool(guess), self.msgs)
+        choices.digests = dict(self.digests)
         if others and len(others) < len(topics) and not chosen & set(others):
             choices.exclude = others
             words += ['-x'] + others
@@ -716,6 +719,9 @@ class Session:
         return self._list(found)
 
     def _list(self, found):
+        if self.bag:  # the page shows the list instead of it
+            self.bag.close()
+        self.bag = self.path = self.library = self.overview = None
         self.found = found
         return {'found': self.list_found()}
 
@@ -740,7 +746,8 @@ class Session:
             plan = [(b, out) for b, out in zip(found.bags, core.export_places(found, target)) if str(b.path) in bags]
             words += ['-o', target]
         others = [b.title for b in found.bags if str(b.path) not in bags]
-        words += ['--without'] + others if others else []
+        plain = [t for t in others if not t.startswith('-')]
+        words += (['--without'] + plain if plain else []) + ['--without=' + t for t in others if t.startswith('-')]
         choices = core.Choices(formats, None, None, None, None, binary, array_columns, bool(guess), msgs)
         words += self._words(formats, binary, array_columns, choices.msgs, guess, force)
         return plan, choices, bool(force), target or str(found.root), core.shell_command([str(Path(core.__file__).resolve())] + words)
@@ -748,11 +755,18 @@ class Session:
     @staticmethod
     def earlier(plan, choices, *_):
         """What is in the folders for the exports already: {path of the bag: (kind, why)}"""
-        seen = {str(b.path): core.earlier_export(out, b, choices) for b, out in plan}
-        return {path: (kind, why or ' '.join(core.shortcomings(report) if report else ())) for path, (kind, why, report) in seen.items() if kind}
+        seen = {}
+        for found, out in plan:
+            try:
+                kind, why, report = core.earlier_export(out, found, choices)
+            except OSError as e:  # the others can still be looked at
+                kind, why, report = 'taken', explain(e), None
+            if kind:
+                seen[str(found.path)] = kind, why or ' '.join(core.shortcomings(report) if report else ())
+        return seen
 
-    def export_batch(self, plan, choices, force, folder, command):
-        """Exports many bags. The result grows while this runs, so that it is there after Stop too."""
+    def export_batch(self, settings, plan, choices, force, folder, command):
+        """Exports many bags. The result grows while this runs, so that it is there after Stop too. The page finds its settings in it again."""
         job, lines, before = self.job, [], 0
         core.Library(choices.msgs)  # so that a wrong path is reported once, and not for every bag
         self.written.add(folder)
@@ -767,7 +781,7 @@ class Session:
             if r['report']:
                 self.written.add(str(out))
             lines = lines + [{k: str(r[k]) if k in ('path', 'out') else r[k] for k in ('path', 'title', 'out', 'state', 'complete', 'notes', 'messages')}]
-            job.result = {'bags': lines, 'count': len(plan), 'folder': folder, 'command': command, 'full': full}
+            job.result = {'bags': lines, 'count': len(plan), 'folder': folder, 'command': command, 'full': full, 'settings': settings}
             if full:
                 break
         return job.result
@@ -860,7 +874,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             plan = session.plan_batch(**q)
             if what == 'batch-command':
                 return self.send(200, {'command': plan[-1], 'earlier': session.earlier(*plan)})
-            return self.send(200, session.start('batch', session.export_batch, *plan))
+            return self.send(200, session.start('batch', session.export_batch, {k: v for k, v in q.items() if k not in ('bags', 'force')}, *plan))
         if what == 'stop':
             if session.job:
                 session.job.stop = True
@@ -900,7 +914,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % nonce)})
 
     def send(self, status, content, kind='application/json', headers=()):
-        data = content if isinstance(content, bytes) else core.dump_json(content).encode('utf-8', 'replace')
+        data = content if isinstance(content, bytes) else core.dump_json(content).encode('utf-8', 'backslashreplace')  # a file name need not be text
         self.send_response(status)
         for name, value in dict({'Content-Type': kind, 'Content-Length': str(len(data)), 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
                                  'X-Content-Type-Options': 'nosniff'}, **dict(headers)).items():

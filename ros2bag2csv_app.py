@@ -230,6 +230,11 @@ class Window(Gtk.ApplicationWindow):
         job = self.server.session.job
         return bool(job and job.state == 'running')
 
+    def lists(self, path):
+        """Does this window show a list with this bag in it? Then the bag itself is not open yet."""
+        found = self.server.session.found
+        return bool(found) and any(str(b.path) == str(path) for b in found.bags)
+
     def empty(self):
         return not self.server.session.bag and not self.server.session.found and not self.busy()
 
@@ -364,7 +369,7 @@ class App(Gtk.Application):
         if not paths and paths is not None and self.get_windows():
             return
         for path in [whole_bag(p) for p in paths or []]:
-            there = next((w for w in self.get_windows() if w.path == path and not w.empty()), None)
+            there = next((w for w in self.get_windows() if w.path == path and not w.empty() and not w.lists(path)), None)
             empty = next((w for w in self.get_windows() if w.empty()), None)
             if there:
                 there.present()

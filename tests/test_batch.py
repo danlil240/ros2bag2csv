@@ -2,7 +2,6 @@
 import errno
 import json
 import os
-from pathlib import Path
 
 import pytest
 from bagkit import T0, Cdr, imu_like, make_db, pose_bag, read_csv
@@ -264,6 +263,121 @@ def test_an_export_that_was_stopped_is_done_again(ros2bag2csv, tmp_path, monkeyp
     assert result['state'] == 'done' and not list((root / 'run_export').glob('*.part'))
 
 
+def two_days(tmp_path):
+    """Two bags with the same name and the same size, but other messages."""
+    a, b = (pose_bag(tmp_path / day / 'run_1' / 'run_1_0.db3', count) for day, count in (('monday', 5), ('tuesday', 6)))
+    assert a.stat().st_size == b.stat().st_size
+    return tmp_path / 'monday', tmp_path / 'tuesday'
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_a_bag_with_the_same_name_does_not_get_the_export_of_another(ros2bag2csv, tmp_path, force):
+    monday, tuesday = two_days(tmp_path)
+    first = export_all(ros2bag2csv, monday, tmp_path / 'all')['run_1']
+    second = export_all(ros2bag2csv, tuesday, tmp_path / 'all', force)['run_1']
+    assert (first['state'], second['state']) == ('done', 'done')
+    assert (first['out'].name, second['out'].name) == ('run_1_export', 'run_1_export_2')
+    assert [len(read_csv(r['out'] / 'chatter.csv')) for r in (first, second)] == [5, 6]
+    for day, out in ((monday, first['out']), (tuesday, second['out'])):  # and each finds its own again
+        again = export_all(ros2bag2csv, day, tmp_path / 'all')['run_1']
+        assert (again['state'], again['out']) == ('before', out)
+
+
+def test_an_unfinished_export_of_another_bag_is_not_replaced(ros2bag2csv, tmp_path, monkeypatch):
+    monday, tuesday = two_days(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(ros2bag2csv, 'scan_arrays', stop)
+        with pytest.raises(ros2bag2csv.Stopped):
+            export_all(ros2bag2csv, monday, tmp_path / 'all')
+    assert export_all(ros2bag2csv, tuesday, tmp_path / 'all')['run_1']['out'].name == 'run_1_export_2'
+    assert export_all(ros2bag2csv, monday, tmp_path / 'all')['run_1']['out'].name == 'run_1_export'
+
+
+def test_a_moved_or_linked_folder_keeps_its_exports(ros2bag2csv, tmp_path):
+    root = field(tmp_path)
+    export_all(ros2bag2csv, root)
+    (tmp_path / 'link').symlink_to(root)
+    assert {r['state'] for r in export_all(ros2bag2csv, tmp_path / 'link').values()} == {'before'}
+    (tmp_path / 'link').unlink()
+    root.rename(tmp_path / 'archive')
+    assert {r['state'] for r in export_all(ros2bag2csv, tmp_path / 'archive').values()} == {'before'}
+
+
+def test_a_new_recording_in_the_same_place_is_noticed(ros2bag2csv, tmp_path):
+    path = pose_bag(tmp_path / 'x' / 'run.db3', 5)
+    size = path.stat().st_size
+    export_all(ros2bag2csv, tmp_path / 'x')
+    path.unlink()
+    assert pose_bag(path, 6).stat().st_size == size
+    os.utime(str(path), (path.stat().st_atime, path.stat().st_mtime + 60))
+    result = export_all(ros2bag2csv, tmp_path / 'x')['run.db3']
+    assert result['state'] == 'taken' and 'changed' in result['notes'][0]
+
+
+def test_an_export_from_inside_the_bag_folder_is_recognised(ros2bag2csv, tmp_path, run, monkeypatch):
+    root = field(tmp_path)
+    monkeypatch.chdir(root / 'monday' / 'run_1')
+    assert run('export', '.', '-o', '../run_1_export')[0] == 0
+    assert export_all(ros2bag2csv, root)['monday/run_1']['state'] == 'before'
+
+
+def stop(*_, **__):
+    from ros2bag2csv import Stopped
+    raise Stopped
+
+
+def full(*_, **__):
+    raise OSError(errno.ENOSPC, 'No space left on device')
+
+
+@pytest.mark.parametrize('replace', [False, True])
+@pytest.mark.parametrize('when', ['before the first message', 'between two groups of topics', 'at the report'])
+def test_an_export_can_be_stopped_at_any_moment(ros2bag2csv, tmp_path, monkeypatch, when, replace):
+    root, real, groups = tmp_path / 'x', ros2bag2csv.scan_arrays, []
+    pose_bag(root / 'run.db3')
+    if replace:
+        export_all(ros2bag2csv, root, formats=('jsonl',))
+
+    def second_group(*a):
+        groups.append(1)
+        return stop() if len(groups) == 2 else real(*a)
+    with monkeypatch.context() as m:
+        if when == 'at the report':
+            whole = ros2bag2csv.write_whole
+            m.setattr(ros2bag2csv, 'write_whole', lambda path, text: full() if path.name == 'export_report.json' else whole(path, text))
+            assert export_all(ros2bag2csv, root, force=replace)['run.db3']['full']
+        else:
+            m.setattr(ros2bag2csv, 'BATCH', 1)
+            m.setattr(ros2bag2csv, 'scan_arrays', stop if when == 'before the first message' else second_group)
+            with pytest.raises(ros2bag2csv.Stopped):
+                export_all(ros2bag2csv, root, force=replace)
+    result = export_all(ros2bag2csv, root)['run.db3']
+    assert result['state'] == 'done' and len(read_csv(result['out'] / 'chatter.csv')) == 20
+    assert not list(result['out'].glob('*.part'))
+    assert export_all(ros2bag2csv, root)['run.db3']['state'] == 'before'
+
+
+def test_changed_field_names_are_exported_again(ros2bag2csv, tmp_path):
+    make_db(tmp_path / 'x' / 'w.db3', [('/wheel', 'my_robot_msgs/msg/WheelState')], [(0, T0 + i * 10**7, imu_like(i)) for i in range(60)])
+    names = tmp_path / 'x' / 'w_definitions' / 'my_robot_msgs' / 'msg' / 'WheelState.msg'
+    names.parent.mkdir(parents=True)
+    text = 'std_msgs/Header header\nfloat64 angle\nfloat64 weight\nuint8 mode\nfloat32 volts\nint32 ticks\nstring drive_state\n'
+    names.write_text(text)
+    assert [export_all(ros2bag2csv, tmp_path / 'x')['w.db3']['state'] for _ in range(2)] == ['done', 'before']
+    names.write_text(text.replace('angle', 'heading'))
+    result = export_all(ros2bag2csv, tmp_path / 'x')['w.db3']
+    assert result['state'] == 'taken' and 'definitions' in result['notes'][0]
+    assert 'heading' in read_csv(export_all(ros2bag2csv, tmp_path / 'x', force=True)['w.db3']['out'] / 'wheel.csv')[0]
+
+
+def test_a_name_that_is_not_text(ros2bag2csv, tmp_path):
+    try:
+        pose_bag(tmp_path / 'x' / os.fsdecode(b'caf\xe9.db3'))
+    except (OSError, UnicodeError):
+        pytest.skip('this disk only takes UTF-8 names')
+    assert [[r['state'] for r in export_all(ros2bag2csv, tmp_path / 'x').values()] for _ in range(2)] == [['done'], ['before']]
+
+
 @pytest.mark.parametrize('name, text', [('notes.txt', 'mine'), ('export_report.json', '{"topics": 3'), ('export_report.json', '[]'), ('export_report.json', '{"bag": 3}')])
 def test_folders_with_other_files_are_left_alone(ros2bag2csv, tmp_path, name, text):
     root = field(tmp_path)
@@ -280,9 +394,9 @@ def test_the_report_says_how_it_was_made(ros2bag2csv, tmp_path, run):
     path = pose_bag(tmp_path / 'b.db3')
     assert run('export', path, '-o', tmp_path / 'out', '-t', '/chatter', '-f', 'both', '--start', '0.05')[0] == 0
     report = json.loads((tmp_path / 'out' / 'export_report.json').read_text())
-    assert report['bag_bytes'] == path.stat().st_size
+    assert report['bag'] == str(path) and report['bag_bytes'] == path.stat().st_size
     assert report['settings'] == {'topics': ['/chatter'], 'exclude': [], 'formats': ['csv', 'jsonl'], 'start': '0.05', 'end': None, 'binary': 'files',
-                                  'array_columns': 32, 'guess': True, 'definitions': []}
+                                  'array_columns': 32, 'guess': True, 'definitions': {}}
 
 
 # The command line
@@ -334,6 +448,13 @@ def test_bags_can_be_left_out(tmp_path, run):
     code, text = run('export', '--all', root, '--without', 'munday/*')
     assert code == 1 and 'No bag matches "munday/*"' in text
     assert 'needs --all' in run('export', root / 'loose' / 'a.db3', '--without', 'x')[1]
+
+
+def test_a_bag_whose_name_starts_with_a_dash_can_be_left_out(tmp_path, run):
+    for name in ('-x.db3', 'b.db3', 'c.db3'):
+        pose_bag(tmp_path / 'x' / name, 3)
+    assert run('export', '--all', tmp_path / 'x', '--without=-x.db3', '--without', 'b.db3')[0] == 0
+    assert [p.name for p in (tmp_path / 'x').iterdir() if p.is_dir()] == ['c_export']
 
 
 def test_topics_and_times_work_for_all_bags(tmp_path, run):

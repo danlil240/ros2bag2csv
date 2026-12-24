@@ -1,4 +1,5 @@
 """The web interface, used over HTTP the way the page uses it."""
+import contextlib
 import http.client
 import json
 import math
@@ -658,6 +659,87 @@ def test_an_earlier_export_with_something_missing_says_so(page, tmp_path):
     assert states(page.wait()) == {'crash.db3': 'incomplete'}
     kind, why = page.post('batch-command', **body)['earlier'][str(path)]
     assert kind == 'same' and 'repaired copy' in why
+
+
+def test_the_list_opens_after_the_open_bag_was_moved(page, tmp_path):
+    path = pose_bag(tmp_path / 'inbox' / 'run.db3', 5)
+    page.open(path)
+    (tmp_path / 'day').mkdir()
+    path.rename(tmp_path / 'day' / 'run.db3')
+    body = batch(page, tmp_path / 'day')
+    assert page.get('state')['bag'] is None
+    page.post('batch', **body)
+    assert states(page.wait()) == {'run.db3': 'done'}
+
+
+def test_a_bag_that_grows_while_the_list_is_shown(page, tmp_path):
+    folder = tmp_path / 'x' / 'run'
+    pose_bag(folder / 'run_0.db3', 5)
+    body = batch(page, tmp_path / 'x')
+
+    def known():
+        return page.post('batch-command', **body)['earlier'].get(str(folder), ['nothing'])[0]
+    page.post('batch', **body)
+    page.wait()
+    assert known() == 'same'
+    pose_bag(folder / 'run_1.db3', 5)
+    assert known() == 'taken'
+    page.post('batch', **body)
+    assert states(page.wait()) == {'run': 'taken'}
+    page.post('batch', **dict(body, force=True))
+    assert page.wait()['result']['bags'][0]['messages'] == 20 and known() == 'same'
+
+
+@pytest.mark.skipif(not getattr(os, 'getuid', lambda: 0)(), reason='root may read everything')
+def test_a_closed_folder_does_not_hide_the_others(page, tmp_path):
+    root = field(tmp_path)
+    body = batch(page, root)
+    page.post('batch', **body)
+    page.wait()
+    closed = root / 'loose_export'
+    closed.chmod(0)
+    try:
+        got = page.post('batch-command', **body)
+    finally:
+        closed.chmod(0o755)
+    kinds = {Path(p).name if 'loose' in p else p.split(os.sep)[-2]: e for p, e in got['earlier'].items()}
+    assert kinds['loose.db3'][0] == 'taken' and str(closed) in kinds['loose.db3'][1]
+    assert kinds['monday'][0] == kinds['tuesday'][0] == 'same' and got['command']
+
+
+def test_the_result_says_for_which_settings_it_is(page, tmp_path):
+    body = batch(page, field(tmp_path), binary='skip')
+    page.post('batch', **body)
+    assert page.wait()['result']['settings'] == {k: v for k, v in body.items() if k not in ('bags', 'force')}
+
+
+def test_definitions_that_change_on_the_disk_later_are_not_claimed(page, tmp_path):
+    make_db(tmp_path / 'x' / 'w.db3', [tuple(WHEEL)], [(0, T0 + i * 10**7, imu_like(i)) for i in range(60)])
+    names = tmp_path / 'x' / 'w_definitions' / 'my_robot_msgs' / 'msg' / 'WheelState.msg'
+    names.parent.mkdir(parents=True)
+    text = 'std_msgs/Header header\nfloat64 angle\nfloat64 weight\nuint8 mode\nfloat32 volts\nint32 ticks\nstring drive_state\n'
+    names.write_text(text)
+    page.open(tmp_path / 'x' / 'w.db3')
+    names.write_text(text.replace('angle', 'heading'))  # the window still uses the old names
+    page.export([WHEEL], tmp_path / 'x' / 'w_export')
+    earlier = page.post('batch-command', **batch(page, tmp_path / 'x'))['earlier']
+    assert [e[0] for e in earlier.values()] == ['taken']
+
+
+def test_names_that_are_not_text_or_look_like_an_option(page, tmp_path, run):
+    names = ['-x.db3', 'b.db3']
+    with contextlib.suppress(OSError, UnicodeError):  # some disks only take UTF-8
+        pose_bag(tmp_path / 'x' / os.fsdecode(b'caf\xe9.db3'), 5)
+        names.append(os.fsdecode(b'caf\xe9.db3'))
+    for name in names[:2]:
+        pose_bag(tmp_path / 'x' / name, 5)
+    body = batch(page, tmp_path / 'x')
+    assert len(body['bags']) == len(names)
+    page.post('batch', **body)
+    assert states(page.wait()) == dict.fromkeys(names, 'done')
+    command = page.post('batch-command', **batch(page, tmp_path / 'x', names[1:], target=str(tmp_path / 'out')))['command']
+    assert run(*shlex.split(command)[2:])[0] == 0
+    assert not (tmp_path / 'out' / '-x_export').exists() and (tmp_path / 'out' / 'b_export').exists()
 
 
 def test_an_export_of_all_topics_in_the_window_counts_as_done(page, tmp_path):

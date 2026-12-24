@@ -75,7 +75,8 @@ Go to a folder on the start page and press "Export all bags in this folder", or 
 | In one folder | `<folder>/monday/run_1_export` |
 
 - A bag that fails does not stop the rest. The list says for each bag whether its export is done, incomplete or failed, and why.
-- Bags that already have the same export are skipped, so after Stop or with new recordings just export again. An export with other settings stays as it is, unless you tick "Replace earlier exports".
+- Bags that already have the same export are skipped, so after Stop just export again. For new recordings, open the folder again first. An export with other settings stays as it is, unless you tick "Replace earlier exports".
+- The export of another bag with the same name is never replaced. The new one goes to `run_1_export_2`.
 - Names you gave to the fields of a guessed type are used if their folder `<bag>_definitions` is next to the bag.
 
 The same works in the browser page and in the terminal:

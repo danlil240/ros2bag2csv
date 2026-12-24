@@ -21,6 +21,7 @@ import csv
 import datetime
 import errno
 import fnmatch
+import hashlib
 import glob
 import heapq
 import itertools
@@ -302,6 +303,20 @@ class DictSource:
         return self.types.get(name)
 
 
+def definition_files(root):
+    """The interface files below a folder, or the file itself."""
+    return [root] if root.is_file() else sorted(p for e in ('idl', 'msg', 'srv', 'action') for p in root.rglob('*.' + e))
+
+
+def definitions_digest(path):
+    """A short text that changes when one of the interface files below a folder does."""
+    digest = hashlib.sha256()
+    with contextlib.suppress(OSError):  # whoever reads the definitions says what is wrong
+        for p in definition_files(Path(path)):
+            digest.update(('%s\0' % '/'.join(p.parts[-3:])).encode('utf-8', 'surrogateescape') + hashlib.sha256(p.read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
 class FolderSource:
     """All interface files below a folder (a workspace, a package, a git clone) or a single file."""
 
@@ -312,7 +327,7 @@ class FolderSource:
         self.label = 'your files'
         self.types = {}
         self.loose = {}
-        files = [root] if root.is_file() else sorted(p for e in ('idl', 'msg', 'srv', 'action') for p in root.rglob('*.' + e))
+        files = definition_files(root)
         for p in files:
             kind = p.suffix[1:]
             text = p.read_text('utf-8', 'replace')
@@ -1421,6 +1436,8 @@ class Bag:
         listed = [Path(str(p)).name for p in self.metadata.get('relative_file_paths') or []]
         paths.sort(key=lambda p: listed.index(p.name) if p.name in listed else len(listed))
         self.absent = [n for n in listed if n not in {p.name for p in paths}]
+        stats = [p.stat() for p in paths]  # before reading: what is added later is not part of an export
+        self.origin = {'bag': os.path.abspath(str(self.root)), 'bag_bytes': sum(s.st_size for s in stats), 'bag_changed': max((s.st_mtime for s in stats), default=0)}
         self.files = [DbFile(p, self.workspace) for p in paths]
         self._merge()
 
@@ -2975,15 +2992,42 @@ class Choices:
     def __init__(self, formats=('csv',), topics=None, exclude=None, start=None, end=None, binary='files', array_columns=32, guess=True, msgs=()):
         self.formats, self.topics, self.exclude, self.start, self.end = tuple(formats), topics, exclude, start, end
         self.binary, self.array_columns, self.guess, self.msgs = binary, array_columns, guess, [os.path.abspath(os.path.expanduser(str(m))) for m in msgs]
+        self.digests = {}  # of the folders with definitions, because a workspace can be large
 
     def record(self):
-        """The choices as they are written into the report. Two exports of a bag with the same record have the same content."""
+        """The choices as they are written into the report. Two exports of a bag with the same_settings() have the same content."""
+        for path in self.msgs:
+            self.digests.setdefault(path, definitions_digest(path))
         return {'topics': list(self.topics) if self.topics else 'all', 'exclude': list(self.exclude or ()), 'formats': sorted(set(self.formats)),
-                'start': self.start, 'end': self.end, 'binary': self.binary, 'array_columns': self.array_columns, 'guess': self.guess, 'definitions': self.msgs}
+                'start': self.start, 'end': self.end, 'binary': self.binary, 'array_columns': self.array_columns, 'guess': self.guess,
+                'definitions': {path: self.digests[path] for path in self.msgs}}
 
     def options(self, bag, out, force=False, missing=None):
         return Options(out, select_topics(bag, self.topics, self.exclude, missing), self.formats, parse_time(self.start, bag), parse_time(self.end, bag),
                        self.binary, self.array_columns, force, Library(self.msgs, bag.definitions()), self.guess, self.record())
+
+
+def same_settings(one, other, but=()):
+    """Compares two records. Where definitions are does not matter, only what they say."""
+    def plain(record):
+        found = record.get('definitions')
+        return {k: v for k, v in dict(record, definitions=list(found.values()) if isinstance(found, dict) else found).items() if k not in but}
+    return plain(one) == plain(other)
+
+
+REPORT = 'export_report.json'  # of a finished export. While one runs, REPORT + '.part' says from which bag it is
+
+
+def write_whole(path, text):
+    """Writes a text file that is complete or not there at all."""
+    new = path.with_name(path.name + '.new')
+    try:
+        new.write_bytes(text.encode('utf-8', 'backslashreplace'))  # a file name need not be text. In JSON this is a valid escape
+        os.replace(str(new), str(path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            new.unlink()
+        raise
 
 
 def file_stems(topics):
@@ -3085,8 +3129,10 @@ def export_once(bag, options):
     progress.close()
     options.out_dir.mkdir(parents=True, exist_ok=True)
     out = options.out_dir
+    unfinished = out / (REPORT + '.part')
+    write_whole(unfinished, json.dumps(dict(bag.origin, state='This export is not finished.'), indent=2, ensure_ascii=False) + '\n')
     with contextlib.suppress(FileNotFoundError):  # a report means that the export is complete, so an old one must not stay while files are replaced
-        (out / 'export_report.json').unlink()
+        (out / REPORT).unlink()
     stems = file_stems(topics)
     rejected = Rejected(out)
     writers = []
@@ -3124,9 +3170,10 @@ def export_once(bag, options):
             path = out / 'message_definitions' / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, 'utf-8')
-    report = {
-        'tool': 'ros2bag2csv ' + __version__, 'bag': str(bag.root), 'repaired': [f.path.name for f in bag.files if f.salvaged], 'start_ns': bag.start, 'end_ns': bag.end,
-        'seconds': round(time.monotonic() - begun, 1), 'bag_bytes': bag.size, 'settings': options.settings, 'topics': []}
+    report = dict({'tool': 'ros2bag2csv ' + __version__}, **bag.origin)
+    report.update({
+        'repaired': [f.path.name for f in bag.files if f.salvaged], 'start_ns': bag.start, 'end_ns': bag.end,
+        'seconds': round(time.monotonic() - begun, 1), 'settings': options.settings, 'topics': []})
     for t in topics:
         r = resolved.get(t.key)
         rows, files = results.get(t.key, (0, 0))
@@ -3134,7 +3181,8 @@ def export_once(bag, options):
             'topic': t.name, 'type': t.type, 'messages': t.count, 'exported': rows, 'undecoded': rejected.counts.get(t.key, 0),
             'files': ['%s.%s' % (stems[t.key], f) for f in options.formats] if t.key in results else [], 'binary_files': files,
             'layout_source': 'no messages' if r is None else r.source if r.layout else 'raw bytes', 'note': r.note if r else ''})
-    (out / 'export_report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', 'utf-8')
+    write_whole(out / REPORT, json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+    unfinished.unlink()
     return report
 
 
@@ -3274,8 +3322,44 @@ def find_bags(folder):
     return Search(root, sorted(bags, key=lambda b: order(b.title)), sorted(unsupported, key=order), sorted(unreadable, key=order))
 
 
+def measured(found):
+    """The same bag with its size and time as they are now. It may have grown since the search."""
+    with contextlib.suppress(OSError, BagError):  # opening it says what is wrong
+        stats = [p.stat() for p in bag_files(found.path)[1]]
+        return found._replace(size=sum(s.st_size for s in stats), files=len(stats), changed=max(s.st_mtime for s in stats))
+    return found
+
+
+def read_report(out):
+    """(report, is it finished?) of the export in a folder. One that was stopped only says from which bag it is. (None, False) if there is no export."""
+    for name, finished in ((REPORT, True), (REPORT + '.part', False)):
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError, ValueError):
+            report = json.loads((out / name).read_text('utf-8'))
+            if isinstance(report, dict) and isinstance(report.get('bag'), str):
+                return report, finished
+    return None, False
+
+
+def is_from(report, found):
+    """Is this the report of this bag, and not of another one with the same name?"""
+    path = Path(report['bag'])
+    if path.name != found.path.name:
+        return False
+    if not path.is_absolute():  # by an older version. It also lacks the settings, so it is not taken for finished
+        return True
+    try:
+        return os.path.samefile(str(path), str(found.path))
+    except OSError:  # there is no bag any more, so this one may have been moved
+        found = measured(found)
+        return (report.get('bag_bytes'), report.get('bag_changed')) == (found.size, found.changed)
+
+
 def export_places(search, target=None):
-    """The folder for the export of each bag: next to the bag, or in the target with the same subfolders."""
+    """The folder for the export of each bag: next to the bag, or in the target with the same subfolders. The export of another bag is never used."""
+    def of_another(path, found):
+        with contextlib.suppress(OSError):  # not readable: the export says so
+            report = read_report(path)[0]
+            return bool(report) and not is_from(report, found)
     places, used = [], set()
     for found in search.bags:
         folder = found.path.parent
@@ -3283,7 +3367,7 @@ def export_places(search, target=None):
             folder = Path(target) if found.path == search.root else Path(target) / folder.relative_to(search.root)
         name = path = folder / (bag_name(found.path) + '_export')
         n = 1
-        while str(path).lower() in used:
+        while str(path).lower() in used or of_another(path, found):
             n += 1
             path = name.with_name('%s_%d' % (name.name, n))
         used.add(str(path).lower())
@@ -3302,25 +3386,23 @@ def choices_for(found, choices):
 
 def earlier_export(out, found, choices):
     """What an earlier export left in this folder: (kind, why, report). The kind is '' (nothing), 'same', 'unfinished' or 'taken' (something else)."""
-    names = [p.name for p in out.iterdir()] if out.is_dir() else []
-    if not names:
+    if not out.is_dir() or not any(out.iterdir()):
         return '', '', None
-    try:
-        report = json.loads((out / 'export_report.json').read_text('utf-8'))
-        name, size, settings = Path(report['bag']).name, report.get('bag_bytes'), report.get('settings')
-    except FileNotFoundError:
-        if any(n.endswith('.part') for n in names):
-            return 'unfinished', '', None
+    report, finished = read_report(out)
+    if not report:
         return 'taken', '%s has other files in it.' % out, None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return 'taken', '%s has other files in it.' % out, None
-    if name != found.path.name:
+    if not is_from(report, found):
         return 'taken', '%s has the export of another bag.' % out, None
-    if not settings:
+    if not finished:
+        return 'unfinished', '', None
+    settings, wanted = report.get('settings'), choices_for(found, choices).record()
+    if not isinstance(settings, dict):
         return 'taken', '%s has an earlier export that does not say with which settings it was made.' % out, None
-    if settings != choices_for(found, choices).record():
-        return 'taken', '%s has an export with other settings.' % out, None
-    if size != found.size:
+    if not same_settings(settings, wanted):
+        what = 'field names or message definitions' if same_settings(settings, wanted, but=['definitions']) else 'settings'
+        return 'taken', '%s has an export with other %s.' % (out, what), None
+    found = measured(found)
+    if (report.get('bag_bytes'), report.get('bag_changed')) != (found.size, found.changed):
         return 'taken', 'The bag has changed since it was exported to %s.' % out, None
     return 'same', '', report
 
@@ -3608,7 +3690,7 @@ def build_parser():
     p.add_argument('-o', '--output', metavar='FILE', help='write it here instead of into the bag folder')
     p = command('export', command_export, 'Export topics to CSV or JSONL')
     p.add_argument('-a', '--all', action='store_true', help='BAG is a folder: export every bag in it and in the folders below it, each to a folder of its own')
-    p.add_argument('--without', nargs='+', metavar='BAG', help='with --all: leave these bags out; paths below the folder, patterns such as "*/test_*" work')
+    p.add_argument('--without', nargs='+', action='extend', metavar='BAG', help='with --all: leave these bags out; paths below the folder, patterns such as "*/test_*" work')
     p.add_argument('-o', '--output', metavar='DIR', help='output folder (default: <bag name>_export). With --all it gets a folder for each bag, '
                                                          'in the same subfolders (default: next to each bag)')
     p.add_argument('-t', '--topics', nargs='+', metavar='TOPIC', help='only these topics; patterns such as "/camera/*" work')

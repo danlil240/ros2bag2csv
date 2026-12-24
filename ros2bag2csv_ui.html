@@ -463,7 +463,7 @@ async function run(what, body, place) {  // starts work and waits for it. Return
 }
 function tellEnd(job, place) {  // says why work did not finish
   if (job.state === 'failed') tell('bad', job.error, job.taken && [el('button', {class: 'button', 'data-idle': true, onclick: () => startExport(true)}, 'Replace files')], place);
-  if (job.state === 'stopped') tell('', job.kind === 'batch' ? 'The export was stopped. Export again to go on with the rest.' : job.kind === 'export' ? 'The export was stopped. Unfinished files in the folder end in .part.' : 'Stopped.', null, place);
+  if (job.state === 'stopped') tell('', job.kind === 'batch' ? 'The export was stopped. ' + (app.several.force ? 'With "Replace earlier exports" ticked, the next one starts from the first bag again.' : 'Export again to go on with the rest.') : job.kind === 'export' ? 'The export was stopped. Unfinished files in the folder end in .part.' : 'Stopped.', null, place);
 }
 
 // ---------- Notices ----------
@@ -634,6 +634,7 @@ async function setPlace(change) {
   document.querySelectorAll('[name=place]').forEach(r => { r.checked = (r.value === 'folder') === place.on; });
   if (app.several) {
     $('target').value = place.folder;
+    $('target').scrollLeft = 1e5;
   } else {
     const {on, folder} = place;
     const {out} = await getBag();
@@ -1124,6 +1125,7 @@ function refreshSeveral() {
   const shown = shownBags(), ticked = shown.filter(b => many.chosen.has(b.path)).length;
   $('all').checked = ticked > 0 && ticked === shown.length;
   $('all').indeterminate = ticked > 0 && ticked < shown.length;
+  if ($('pick').hidden && app.place.on) requestAnimationFrame(() => { if ($('target')) $('target').scrollLeft = 1e5; });  // the end of the path says more than its start
   $('pick').hidden = !app.place.on;
   const example = ((chosen[0] || bags[0]).title.replace(/\.db3(\.zstd?)?$/, '') + '_export');
   $('where').textContent = app.place.on ? 'Subfolders are kept, for example ' + example : 'For example ' + example;
@@ -1179,6 +1181,7 @@ async function startSeveral() {
 function endSeveral(job) {
   follow(job);
   tellEnd(job);
+  if (job.state === 'done' && $('force')) $('force').checked = app.several.force = false;  // for this export only
   refreshSeveral();
   const r = job.result;
   if (!r || !$('result')) return;

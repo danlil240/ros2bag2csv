@@ -370,8 +370,14 @@ def test_chosen_bags_go_to_one_folder_and_are_skipped_the_next_time(app, tmp_pat
     press(app, "document.getElementById('go')")
     app.see("document.querySelector('.result')?.innerText.includes('Exported 2 of 2 bags')")
     assert [r[1][1:] for r in app.js(ROWS)] == ['done', 'already exported']
+    app.js("window.before = true")
     app.window.view.reload()
-    app.see("document.querySelector('.result')?.innerText.includes('Exported 2 of 2 bags')")  # nothing is lost with the page
+    app.see("!window.before && document.querySelector('.result')?.innerText.includes('Exported 2 of 2 bags')")  # nothing is lost with the page
+    app.see("!document.getElementById('f-force').hidden && !document.getElementById('go').disabled")
+    press(app, "document.getElementById('force')")
+    press(app, "document.getElementById('go')")
+    app.see(ROWS + ".every(r => r[1].endsWith('done'))")
+    app.see("!document.getElementById('force').checked")
 
 
 def test_closing_while_an_export_runs_asks_first(app, tmp_path, monkeypatch, ros2bag2csv):

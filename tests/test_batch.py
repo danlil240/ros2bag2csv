@@ -386,4 +386,6 @@ def test_ctrl_c_says_how_to_go_on(ros2bag2csv, tmp_path, run, monkeypatch):
         return real(bag, options)
     monkeypatch.setattr(ros2bag2csv, 'export', stop_at_monday)
     code, text = run('export', '--all', field(tmp_path))
-    assert code == 130 and '2 of 4 bags are finished' in text
+    assert code == 130 and '2 of 4 bags are finished' in text and 'goes on with the rest' in text
+    code, text = run('export', '--all', tmp_path / 'field', '--force')
+    assert code == 130 and 'goes on with the rest' not in text  # it would start from the first bag

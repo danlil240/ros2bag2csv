@@ -15,6 +15,7 @@ ros2bag2csv - look into ROS 2 .db3 bags, repair them and export them to CSV or J
 
   ros2bag2csv info BAG         what is in the bag, and is it healthy
   ros2bag2csv export BAG       one CSV (or JSONL) file per topic
+  ros2bag2csv export --all DIR every bag in a folder and its subfolders
   ros2bag2csv recover BAG      writes a clean copy of a damaged bag
   ros2bag2csv metadata BAG     rebuilds a missing or broken metadata.yaml
 

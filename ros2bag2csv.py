@@ -3551,7 +3551,7 @@ def command_export_all(args):
             if result['full']:
                 break
     except KeyboardInterrupt:
-        say('\n%d of %s are finished. The same command goes on with the rest.' % (len(results), plural(len(plan), 'bag')))
+        say('\n%d of %s are finished.%s' % (len(results), plural(len(plan), 'bag'), '' if args.force else ' The same command goes on with the rest.'))
         raise
     say()
     table(['Bag', 'Result', 'Messages', 'What to know'], [

@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import pytest
@@ -76,6 +77,11 @@ def test_a_command_of_someone_else_is_kept(home):
 def test_strange_options_change_nothing(home):
     code, said = sh(home, ROOT / 'install.sh', '--prefix')
     assert code == 1 and '--prefix' in said and files(home) == set()
+
+
+def test_the_icon_is_valid_xml():
+    # The loader of newer desktops refuses the whole icon otherwise, for example for two hyphens inside a comment.
+    assert ElementTree.parse(str(ROOT / 'ros2bag2csv.svg')).getroot().tag == '{http://www.w3.org/2000/svg}svg'
 
 
 def test_the_command_finds_its_parts(home, tmp_path):

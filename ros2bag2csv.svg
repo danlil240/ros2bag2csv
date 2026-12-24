@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- A bag with a recorded signal and the table it becomes. ros2bag2csv_app.py --install puts it in the app menu. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3f86e8"/><stop offset="1" stop-color="#1d2f66"/></linearGradient>
+    <linearGradient id="bag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d9e6fb"/></linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#tile)"/>
+  <rect x="7" y="7" width="114" height="114" rx="27" fill="none" stroke="#fff" stroke-opacity=".18" stroke-width="2"/>
+  <path d="M28 43h72a7 7 0 0 1 7 7.500l-3.600 50.200a10 10 0 0 1-10 9.300H34.600a10 10 0 0 1-10-9.300L21 50.500A7 7 0 0 1 28 43z" fill="#0b1536" fill-opacity=".32" transform="translate(0 3)"/>
+  <path d="M28 43h72a7 7 0 0 1 7 7.500l-3.600 50.200a10 10 0 0 1-10 9.300H34.600a10 10 0 0 1-10-9.300L21 50.500A7 7 0 0 1 28 43z" fill="url(#bag)"/>
+  <path d="M43 54C43 11 85 11 85 54" fill="none" stroke="#ffab3d" stroke-width="7.500" stroke-linecap="round"/>
+  <g fill="#fff"><circle cx="43" cy="54" r="2.200"/><circle cx="85" cy="54" r="2.200"/></g>
+  <path d="M33 69h13l6-8 9 14 8-13 5 7h21" fill="none" stroke="#ff9326" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#2f6fd6">
+    <rect x="32.5" y="80" width="18" height="10" rx="3"/>
+    <rect x="55" y="80" width="18" height="10" rx="3"/>
+    <rect x="77.5" y="80" width="18" height="10" rx="3" fill="#9cc4ff"/>
+    <rect x="32.5" y="94" width="18" height="10" rx="3" fill="#9cc4ff"/>
+    <rect x="55" y="94" width="18" height="10" rx="3"/>
+    <rect x="77.5" y="94" width="18" height="10" rx="3"/>
+  </g>
+</svg>

@@ -1,0 +1,37 @@
+#!/bin/sh
+# One command for the desktop app, the browser page and the terminal. install.sh links it into ~/.local/bin.
+set -eu
+here=$(dirname -- "$(readlink -f -- "$0")")
+python=/usr/bin/python3  # the app needs the GTK packages of the system, which the Python of conda or a virtualenv does not see
+[ -x "$python" ] || python=python3
+
+usage() {
+    cat <<'TEXT'
+ros2bag2csv - look into ROS 2 .db3 bags, repair them and export them to CSV or JSON Lines
+
+  ros2bag2csv [BAG ...]        opens the desktop app
+  ros2bag2csv browser [BAG]    opens the same view in the browser
+  ros2bag2csv guided [BAG]     asks what to do, in the terminal
+
+  ros2bag2csv info BAG         what is in the bag, and is it healthy
+  ros2bag2csv export BAG       one CSV (or JSONL) file per topic
+  ros2bag2csv recover BAG      writes a clean copy of a damaged bag
+  ros2bag2csv metadata BAG     rebuilds a missing or broken metadata.yaml
+
+BAG is a bag folder or a .db3 / .db3.zstd file. The bag itself is never changed.
+Options of a command:  ros2bag2csv export --help
+TEXT
+}
+
+case "${1-}" in
+    info | export | recover | metadata | --version) exec "$python" "$here/ros2bag2csv.py" "$@" ;;
+    guided) shift && exec "$python" "$here/ros2bag2csv.py" "$@" ;;
+    browser) shift && exec "$python" "$here/ros2bag2csv_ui.py" "$@" ;;
+    -h | --help | help) usage && exit 0 ;;
+    -*) ;;  # an option of the app
+    *)
+        for bag in "$@"; do
+            [ -e "$bag" ] || { echo "ros2bag2csv: there is no command and no bag called \"$bag\". See: ros2bag2csv --help" >&2; exit 1; }
+        done ;;
+esac
+exec "$python" "$here/ros2bag2csv_app.py" "$@"

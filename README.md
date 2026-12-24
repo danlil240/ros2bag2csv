@@ -1,0 +1,202 @@
+<img src="ros2bag2csv.svg" width="96" alt="">
+
+# ros2bag2csv
+
+Exports ROS 2 `.db3` bags to CSV or JSON Lines, repairs damaged bags and rebuilds `metadata.yaml`.
+
+The script needs only Python: no ROS, no pip packages, and no source of custom message types. It is written for Python 3.8 or newer and tested on Linux with 3.10, 3.12 and 3.14. Recordings are never changed: repairs are written to a new folder.
+
+There are three ways to use it: a desktop app (Linux only), a page in your browser, or the terminal. All do the same work and write the same files.
+
+## Install
+
+On Linux, get the project and run the installer. It needs no sudo:
+
+```bash
+git clone https://github.com/danlil240/ros2bag2csv.git
+```
+
+```bash
+./ros2bag2csv/install.sh
+```
+
+It installs for your user only:
+
+- the command `ros2bag2csv`, in `~/.local/bin`
+- the app with its icon in the app menu, and under "Open with" for `.db3` files
+- a [skill](skills/ros2bag2csv/SKILL.md) that teaches AI agents to use the command, in `~/.agents/skills` (Codex, OpenCode, Cursor and others) and `~/.claude/skills` (Claude Code)
+
+| Command | What it does |
+|---|---|
+| `ros2bag2csv` | Opens the desktop app. Add bags to open them. |
+| `ros2bag2csv browser` | Opens the page in the browser. |
+| `ros2bag2csv guided` | Asks what to do, in the terminal. |
+| `ros2bag2csv export my_run` | Runs one of the [commands](#commands) below. |
+
+The files are copied to `~/.local/share/ros2bag2csv/app`, so you can move or delete the project folder afterwards. To update, run `git pull` and `install.sh` again. `install.sh --uninstall` removes everything.
+
+You can also use it without installing, as shown below.
+
+## Desktop app
+
+```bash
+python3 ros2bag2csv_app.py
+```
+
+`install.sh` adds it to the app menu. After that, a double-click on a `.db3` file opens it in the app too.
+
+To add only the menu entry, without the command and the skill, use `python3 ros2bag2csv_app.py --install`. `--uninstall` removes it again. This entry points to the project folder, so run `--install` again if you move it.
+
+Open a bag with the Open button or Ctrl+O, or drop its folder or file on the window. Each bag gets its own window. Ctrl+N opens an empty window, Ctrl+W closes one, Ctrl+Q quits. If an export is still running, the app asks before it closes.
+
+What you can do in the window:
+
+- **Timeline:** every topic has a strip that shows when messages were recorded, so gaps stand out. Drag across it to export only a part.
+- **Messages:** click a topic to step through its messages, see images and plot any number over time.
+- **Damaged bags:** they are repaired in a temporary copy when you open them, and the window says what was lost. "Save the repaired bag" writes a clean copy that ROS 2 can play.
+- **Custom types:** if a layout had to be guessed, click the topic and choose "Name the fields". The names are stored as `.msg` files in `<bag>_definitions` next to the bag, and they are used again the next time. In the terminal, pass that folder with `--msgs`.
+- **Export:** the window shows the same export as a command, for scripts.
+
+The app uses GTK 3 and WebKitGTK, which Ubuntu's desktop often has already. If something is missing, the app says so. On Ubuntu and Debian this installs it:
+
+```bash
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
+```
+
+## In the browser
+
+```bash
+python3 ros2bag2csv_ui.py
+```
+
+This opens the same view as a page, also on computers where the app does not run. Choose a bag there, or give it as an argument: `python3 ros2bag2csv_ui.py my_run`. Ctrl-C in the terminal stops the program.
+
+The page is served by your computer for your computer only, and works without an internet connection. To use it for bags on another computer, start it there with `--no-browser --port 8765`, forward the port, and open the printed address, including the part after `#`:
+
+```bash
+ssh -L 8765:127.0.0.1:8765 user@robot
+```
+
+Keep these files in the same folder. The terminal needs only the first, the page the first three, the app all four: [ros2bag2csv.py](ros2bag2csv.py), [ros2bag2csv_ui.py](ros2bag2csv_ui.py), [ros2bag2csv_ui.html](ros2bag2csv_ui.html) and [ros2bag2csv_app.py](ros2bag2csv_app.py).
+
+## In the terminal
+
+```bash
+python3 ros2bag2csv.py
+```
+
+This opens the guided mode. It lists the bags in the current folder, shows what is inside and asks what to do. You can also type or drop a path. At the end of an export it prints the command that does the same without questions.
+
+```
+my_run
+  2 files   1.2 GB   91,129 messages   2023-05-31 07:55:05 UTC, 16.4 s   ROS 2 humble
+
+  Topic          Type                          Messages       Rate  Layout from
+  /imu           sensor_msgs/msg/Imu             34,530  2306.8 Hz  built-in
+  /wheel_state   my_robot_msgs/msg/WheelState     3,454   230.6 Hz  unknown, can be guessed
+
+What do you want to do?
+  > Export                          to CSV or JSON Lines
+    Look at messages
+    Rebuild metadata.yaml           it is missing or wrong
+    Add message definitions         1 topic without one
+    Check every message for damage
+    Open another bag
+    Quit
+```
+
+## Commands
+
+`BAG` is a bag folder, a `.db3` file or a compressed `.db3.zstd` file.
+
+| Command | What it does |
+|---|---|
+| `ros2bag2csv.py info BAG` | Topics, times, health. `--check` reads every message. |
+| `ros2bag2csv.py export BAG` | One CSV per topic in `<bag>_export`. |
+| `ros2bag2csv.py recover BAG` | Writes a clean copy of a damaged bag to `<bag>_recovered`, with `metadata.yaml`. |
+| `ros2bag2csv.py metadata BAG` | Rebuilds `metadata.yaml` in the bag folder. A wrong old one is kept as `.bak`. |
+
+Some exports:
+
+```bash
+python3 ros2bag2csv.py export my_run -t /imu "/camera/*" --start 10 --end 25
+```
+
+```bash
+python3 ros2bag2csv.py export my_run -f jsonl --binary skip -o out
+```
+
+`export --help` lists all options.
+
+## What an export contains
+
+- `<topic>.csv`: the time in the bag in three forms, then one column per field (`pose.position.x`). Arrays of up to 32 elements get one column per element, longer ones one JSON cell (`--array-columns` changes that).
+- `<topic>.jsonl`: one JSON object per message, with the nested structure.
+- A folder per topic for binary data: images as `.png` or `.jpg`, point clouds as `.pcd`, everything else as `.bin`. The table holds the file name.
+- `export_report.json`: how many messages of each topic were written, and where each layout came from.
+- `undecoded_messages.csv`: only if messages did not match their type. Their raw bytes are kept here.
+- `message_definitions/`: only if a layout was guessed.
+
+## Custom types without their source
+
+For each topic the first definition that fits the recorded bytes is used, in this order:
+
+1. folders given with `--msgs` (`.msg`, `.srv`, `.action` or `.idl`; a whole workspace works)
+2. definitions stored in the bag (ROS 2 Iron and newer)
+3. built-in definitions of the standard ROS 2 packages, for Foxy up to today
+4. an installed ROS 2
+
+If none fits, the layout is **guessed from the bytes**. The tool compares messages and looks for the most ordinary explanation: texts and arrays with a length that fits, time stamps that run with the clock, numbers in a normal range.
+
+The field names cannot be recovered, so guessed fields are called `field_3` or `orientation_5`. A draft `.msg` file is written to `message_definitions/`, with the range of values of each field as a comment. Rename the fields there and export again:
+
+```bash
+python3 ros2bag2csv.py export my_run --msgs my_run_export/message_definitions -o named
+```
+
+Guessing has limits, so check the result:
+
+- A few messages with constant values are not enough. Around 20 messages that change are.
+- Fields that never change can be split or joined wrongly: two constant `int16` may appear as one `int32`.
+- Signed and unsigned integers look the same, and a `bool` looks like a `uint8`.
+- Large lists of complex objects, such as Autoware's `DetectedObjects`, may be explained only in part. The unexplained end of each message is then kept as hex text and the topic is marked "partly guessed". You can rename the explained part too.
+
+`--no-guess` writes raw bytes instead.
+
+## Damaged bags
+
+`export` repairs a temporary copy by itself. `recover` writes a clean bag that ROS 2 can play. The repair reads the database pages directly, so it also works when SQLite refuses the file:
+
+- the file is cut off, or parts are zeros or garbage
+- the start of the file, the topic table or the index is destroyed
+- the recorder crashed and left a `-wal` or `-journal` file
+- some files of a split bag are damaged or missing
+
+If the topic table is lost, names and types come from `metadata.yaml` or the other files of the bag. Otherwise standard types are recognized from the data and the topic is called `/unknown_topic_3`.
+
+The `.db3` format has no checksums. Garbage inside the bytes of a message cannot be recognized if the values are still possible ones, so be careful with single odd values from a damaged file.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done, complete |
+| 1 | error, nothing useful was written |
+| 3 | done, but something is missing: lost messages, a repaired file, or raw bytes where no layout was found |
+| 130 | stopped with Ctrl-C; unfinished files end in `.part` |
+
+## Not supported
+
+`.mcap` bags are recognized and refused. Compressed bags need Python 3.14, the `zstandard` package or the `zstd` program.
+
+## Tests
+
+```bash
+python3 -m pytest tests
+```
+
+The tests of the app run on an invisible screen and need `xvfb`; without it they are skipped.
+
+With a ROS 2 installation sourced, `tests/test_against_ros.py` also compares the decoder with ROS itself for every installed message type.
+
+The built-in layouts (field names and types only) come from the Apache-2.0 and BSD licensed packages at [github.com/ros2](https://github.com/ros2).

@@ -551,3 +551,17 @@ def test_a_second_start_uses_the_running_app(screen, tmp_path):
             pass
     assert 'second start ended: 0' in said and 'ended: 0' in said.split('second start')[1], said
     assert json.loads(state.read_text())['recent'] == [str(second), str(first)]
+
+
+def test_long_folder_names_do_not_push_the_export_panel_out_of_the_window(app, tmp_path):
+    root = tmp_path / 'Compressed'
+    bag(root / '2026-12-23 - Field' / '1' / '2026_12_23_13_05_34_mission_0', 'a_recording_with_a_long_name_mission0')
+    bag(root / '2026-12-23 - Field' / '2' / '2026_12_23_16_03_13_mission_0', 'a_recording_with_a_long_name_mission0')
+    window = app.start(root)
+    app.see("document.querySelectorAll('#bags .bagrow').length === 2 && document.querySelector('.form').innerText.includes('For example')")
+    for width in (1200, 1000, 600):
+        window.resize(width, 800)
+        app.see('Math.abs(innerWidth - %d) < 80' % width)
+        wide = app.js("[...document.querySelectorAll('.form, .form *')].filter(e => e.getBoundingClientRect().right > document.documentElement.clientWidth)"
+                      ".map(e => e.tagName + ' ' + e.className + ' ' + e.textContent.slice(0, 60))")
+        assert not wide and app.js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), width

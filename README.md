@@ -4,17 +4,21 @@
 
 Exports ROS 2 bags (`.mcap` and `.db3`) to CSV or JSON Lines, repairs damaged bags and rebuilds `metadata.yaml`.
 
-The script needs only Python: no ROS, no pip packages, and no source of custom message types. It is written for Python 3.8 or newer and tested on Linux with 3.10, 3.12 and 3.14. Recordings are never changed: repairs are written to a new folder.
+The script needs only Python: no ROS, no pip packages, and no source of custom message types. It is written for Python 3.8 or newer. It is tested on Linux with 3.10, 3.12 and 3.14, and on Windows 11 with 3.8 and 3.12. Recordings are never changed: repairs are written to a new folder.
 
-There are three ways to use it: a desktop app (Linux only), a page in your browser, or the terminal. All do the same work and write the same files.
+There are three ways to use it: a desktop app, a page in your browser, or the terminal. All do the same work and write the same files.
 
 ## Install
 
-On Linux, get the project and run the installer. It needs no sudo:
+Get the project:
 
 ```bash
 git clone https://github.com/danlil240/ros2bag2csv.git
 ```
+
+### Linux
+
+Run the installer. It needs no sudo:
 
 ```bash
 ./ros2bag2csv/install.sh
@@ -36,7 +40,27 @@ It installs for your user only:
 
 The files are copied to `~/.local/share/ros2bag2csv/app`, so you can move or delete the project folder afterwards. To update, run `git pull` and `install.sh` again. `install.sh --uninstall` removes everything.
 
-You can also use it without installing, as shown below.
+### Windows
+
+Run the installer in PowerShell or in a command prompt. It needs no admin rights:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ros2bag2csv\install.ps1
+```
+
+It needs Python from [python.org](https://www.python.org/downloads/) or `winget`. The Python from the Microsoft Store cannot be used to install it. It installs for your user only:
+
+- the command `ros2bag2csv`, with the same commands as in the table above. Open a new terminal to use it.
+- the app, in the Start menu and under "Open with" for `.db3` and `.mcap` files
+- the same skill for AI agents, in `.agents\skills` and `.claude\skills` of your user folder
+
+The installer downloads the package [pywebview](https://pywebview.flowrl.com) for the window of the app, into a Python environment of its own. Without an internet connection everything else is installed, and the app opens in the browser.
+
+The files are in `%LOCALAPPDATA%\ros2bag2csv`, so you can move or delete the project folder afterwards. To update, close the app, run `git pull` and the installer again. The same command with `-Uninstall` at the end removes everything except what the app remembers.
+
+### Without installing
+
+You can also use it without installing, as shown below. On Windows, write `py` instead of `python3`.
 
 ## Desktop app
 
@@ -44,11 +68,11 @@ You can also use it without installing, as shown below.
 python3 ros2bag2csv_app.py
 ```
 
-`install.sh` adds it to the app menu. After that, a double-click on a `.db3` or `.mcap` file opens it in the app too.
+On Linux, `install.sh` adds it to the app menu. After that, a double-click on a `.db3` or `.mcap` file opens it in the app too.
 
 To add only the menu entry, without the command and the skill, use `python3 ros2bag2csv_app.py --install`. `--uninstall` removes it again. This entry points to the project folder, so run `--install` again if you move it.
 
-Open a bag with the Open button or Ctrl+O, or drop its folder or file on the window. Each bag gets its own window. Ctrl+N opens an empty window, Ctrl+W closes one, Ctrl+Q quits. If an export is still running, the app asks before it closes.
+Open a bag with the Open button or Ctrl+O, or drop its folder or file on the window. Each bag gets its own window. Ctrl+N opens an empty window, Ctrl+W closes one, Ctrl+Q closes all of them (on Windows only this one). If an export is still running, the app asks before it closes.
 
 What you can do in the window:
 
@@ -59,7 +83,9 @@ What you can do in the window:
 - **Export:** choose "Next to the bag" (the default) or "In one folder". The app remembers the folder for the next bags. The window also shows the same export as a command, for scripts.
 - **Many bags:** see [below](#many-bags-at-once).
 
-The app uses GTK 3 and WebKitGTK, which Ubuntu's desktop often has already. If something is missing, the app says so. On Ubuntu and Debian this installs it:
+On Windows the app needs the package `pywebview` and Microsoft's WebView2, which is part of Windows 11. The installer takes care of the package. If one of them is missing, the page opens in the browser instead.
+
+On Linux the app uses GTK 3 and WebKitGTK, which Ubuntu's desktop often has already. If something is missing, the app says so. On Ubuntu and Debian this installs it:
 
 ```bash
 sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
@@ -105,7 +131,7 @@ The page is served by your computer for your computer only, and works without an
 ssh -L 8765:127.0.0.1:8765 user@robot
 ```
 
-Keep these files in the same folder. The terminal needs only the first, the page the first three, the app all four: [ros2bag2csv.py](ros2bag2csv.py), [ros2bag2csv_ui.py](ros2bag2csv_ui.py), [ros2bag2csv_ui.html](ros2bag2csv_ui.html) and [ros2bag2csv_app.py](ros2bag2csv_app.py).
+Keep these files in the same folder. The terminal needs only the first, the page the first three, the app all four: [ros2bag2csv.py](ros2bag2csv.py), [ros2bag2csv_ui.py](ros2bag2csv_ui.py), [ros2bag2csv_ui.html](ros2bag2csv_ui.html) and [ros2bag2csv_app.py](ros2bag2csv_app.py). On Windows the app also needs [ros2bag2csv_windows.py](ros2bag2csv_windows.py) and [ros2bag2csv.ico](ros2bag2csv.ico).
 
 ## In the terminal
 
@@ -230,7 +256,7 @@ Garbage inside the bytes of a message cannot be recognized if the values are sti
 - Attachments in `.mcap` files. They are mentioned, but not exported.
 - Turning `.db3` into `.mcap` or back. `ros2 bag convert` does that.
 
-Zstandard compression needs Python 3.14, the `zstandard` package or the `zstd` program. LZ4, which ROS 2 uses only on request, needs the `lz4` package or program.
+Zstandard compression needs Python 3.14, the `zstandard` package or the `zstd` program. On Windows, the message about it shows the command that installs the package in the right place. LZ4, which ROS 2 uses only on request, needs the `lz4` package or program.
 
 ## Tests
 
@@ -238,7 +264,9 @@ Zstandard compression needs Python 3.14, the `zstandard` package or the `zstd` p
 python3 -m pytest tests
 ```
 
-The tests of the app run on an invisible screen and need `xvfb`; without it they are skipped.
+On Linux the tests of the app run on an invisible screen and need `xvfb`; without it they are skipped. On Windows they need `pywebview` and open windows for a moment. The tests of the installers use folders and registry keys of their own.
+
+GitHub runs the tests on Linux and Windows for every push.
 
 With a ROS 2 installation sourced, `tests/test_against_ros.py` also compares the decoder with ROS itself for every installed message type, and `tests/test_mcap_against_ros.py` exchanges `.mcap` bags with it in both directions.
 

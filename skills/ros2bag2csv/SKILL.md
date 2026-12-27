@@ -7,7 +7,7 @@ description: Use when a task involves a ROS 2 bag recording (a rosbag2 folder, .
 
 The `ros2bag2csv` command inspects, exports and repairs ROS 2 bags, both `.mcap` and `.db3`. It needs no ROS and no pip packages, and it never changes the recorded data. Use it instead of writing a CDR decoder or installing rosbag2.
 
-**Always give a subcommand from this table.** Without one, `ros2bag2csv` and `ros2bag2csv BAG` open a window on the user's screen and block until it is closed. See [For the user](#for-the-user).
+**Always give a subcommand from this table.** Without one, `ros2bag2csv` and `ros2bag2csv BAG` open a window on the user's screen and, on Linux, block until it is closed. See [For the user](#for-the-user).
 
 | Command | What it does |
 |---|---|
@@ -58,7 +58,7 @@ An export folder without `export_report.json` is not complete.
 | Option | Effect |
 |---|---|
 | `-o DIR` | output folder. One with files in it is refused unless you add `--force`, which replaces files of the same name |
-| `-t TOPIC ...` / `-x TOPIC ...` | only these topics / all but these. Quote patterns: `"/camera/*"` |
+| `-t TOPIC ...` / `-x TOPIC ...` | only these topics / all but these. Quote patterns: `"/camera/*"`. In Git Bash on Windows, put `MSYS_NO_PATHCONV=1` before the command, or it turns `/camera` into a path |
 | `--start T`, `--end T` | seconds from the start of the bag, Unix time, or `2024-05-31T14:00:00` (UTC, unless it ends with a zone such as `+02:00`). Both ends are included |
 | `-f csv\|jsonl\|both` | the format, default `csv`. JSON Lines keeps the nested structure |
 | `--binary files\|skip\|hex` | images, point clouds and other data over 256 bytes: files (default), left out, which is faster and smaller, or hex text in the table |
@@ -153,11 +153,11 @@ If only `metadata.yaml` is missing or wrong, `ros2bag2csv metadata BAG` is enoug
 
 ## For the user
 
-These are for a person. They block until they are closed, so start them only when the user asks to look at a bag, and in the background.
+These are for a person. Most of them block until they are closed, so start them only when the user asks to look at a bag, and in the background.
 
 | Command | What the user gets |
 |---|---|
-| `ros2bag2csv BAG` | the desktop app (Linux). Without a bag it starts empty |
+| `ros2bag2csv BAG` | the desktop app. Without a bag it starts empty |
 | `ros2bag2csv browser BAG` | the same view as a page in the browser |
 | `ros2bag2csv guided BAG` | questions and menus in the terminal. It needs the user's own terminal, so give them the command. Without a terminal it only prints what `info` prints |
 
@@ -177,5 +177,5 @@ It prints an address. The user runs `ssh -L 8765:127.0.0.1:8765 user@robot` on t
 - Topics in an `.mcap` file that are not ROS 2 data (JSON, Protobuf) and attachments are not exported.
 - If the command says that it needs `zstandard` or `lz4`, the recording is compressed. Ask the user before you install something.
 - Large exports take time and disk space. Compare the size that `info` shows with the free space, and use `-t`, `--start`, `--end` and `--binary skip`. Damaged and `.zstd` files also need space for a temporary copy: set `TMPDIR` to a folder on a larger disk.
-- If the command is not found, try `~/.local/bin/ros2bag2csv`. If it is not installed, the user can get it with `git clone https://github.com/danlil240/ros2bag2csv.git` and `./ros2bag2csv/install.sh` (Linux, no sudo). Ask before you install it for them.
-- `ros2bag2csv --version` shows the version. If an option or `.mcap` is refused, it is an old one. To update, the user runs `git pull` and `./install.sh` in their copy of the project.
+- If the command is not found, try `~/.local/bin/ros2bag2csv`, on Windows `%LOCALAPPDATA%\ros2bag2csv\bin\ros2bag2csv.exe`. If it is not installed, the user can get it with `git clone https://github.com/danlil240/ros2bag2csv.git` and `./ros2bag2csv/install.sh` (Linux, no sudo) or `powershell -ExecutionPolicy Bypass -File ros2bag2csv\install.ps1` (Windows, no admin rights). Ask before you install it for them.
+- `ros2bag2csv --version` shows the version. If an option or `.mcap` is refused, it is an old one. To update, the user runs `git pull` and the installer again in their copy of the project.

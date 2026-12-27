@@ -36,6 +36,7 @@ for needed in (PAGE.with_name('ros2bag2csv.py'), PAGE):
 
 import ros2bag2csv as core  # noqa: E402
 
+NAME = 'ros2bag2csv'
 PORT = 8765
 SAMPLES = 200        # messages behind the small charts of a topic
 SAMPLE_BYTES = 64e6  # fewer samples when the messages are large
@@ -114,6 +115,100 @@ def show_folder(path):
     else:
         subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# What the desktop apps remember between starts
+# ---------------------------------------------------------------------------------------------
+
+def data_home():
+    if os.name == 'nt':
+        return Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+    return Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
+
+
+def state_file():
+    return data_home() / NAME / 'app.json'
+
+
+def load_state():
+    """{recent: paths, size: [width, height], maximized, target: {on, folder}}. Anything strange in the file is ignored."""
+    try:
+        got = json.loads(state_file().read_text('utf-8'))
+    except (OSError, ValueError):
+        got = {}
+    got = got if isinstance(got, dict) else {}
+    recent, size, target = got.get('recent'), got.get('size'), got.get('target')
+    target = target if isinstance(target, dict) else {}
+    folder = target.get('folder') if isinstance(target.get('folder'), str) else ''
+    good_size = isinstance(size, list) and len(size) == 2 and all(type(n) is int and 300 <= n <= 10000 for n in size)
+    return {'recent': [p for p in recent if isinstance(p, str)][:8] if isinstance(recent, list) else [],
+            'size': size if good_size else [1240, 820], 'maximized': got.get('maximized') is True,
+            'target': {'on': target.get('on') is True and bool(folder), 'folder': folder}}  # where exports go; off: next to the bag
+
+
+SAVING = threading.Lock()
+
+
+@contextlib.contextmanager
+def saving(folder):
+    """One at a time. On Windows every window is a program of its own, so there the others wait too, but not for long."""
+    with SAVING:
+        release, end = None, time.monotonic() + 2
+        while os.name == 'nt' and not release and time.monotonic() < end:
+            try:
+                release = core.held_by_windows(folder)
+            except BlockingIOError:
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if release:
+                release()
+
+
+def save_state(**changes):
+    path = state_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with saving(path.parent):
+            part = path.with_name('%s.%d.part' % (path.name, os.getpid()))
+            old = load_state()
+            new = {k: v(old[k]) if callable(v) else v for k, v in changes.items()}
+            part.write_text(json.dumps(dict(old, **new), indent=2, ensure_ascii=False) + '\n', 'utf-8')
+            for tries in range(20, -1, -1):
+                try:
+                    os.replace(str(part), str(path))
+                    break
+                except PermissionError:  # on Windows, while another window reads it
+                    if not tries:
+                        raise
+                    time.sleep(0.02)
+    except OSError as e:
+        core.warn('The settings of the app could not be saved: %s' % e)
+
+
+def remember_bag(path):
+    save_state(recent=lambda old: [path] + [p for p in old if p != path][:7])
+
+
+def whole_bag(path):
+    """The folder of the bag if this is one of its files, else the path itself."""
+    path = Path(os.path.abspath(path))
+    if core.BAG_FILE.search(path.name) and path.is_file():
+        with contextlib.suppress(core.BagError, OSError):
+            parts = [p.name for p in core.bag_files(path.parent)[1]]  # a converted copy in the same folder is not part of the bag
+            if list_folder(str(path.parent))['is_bag'] and (path.name in parts or path.name.rsplit('.', 1)[0] in parts):
+                return str(path.parent)
+    return str(path)
+
+
+def start_folder(path=None):
+    """Where dialogs and the list of bags begin: beside the last bag, unless the app was started in some folder."""
+    if path:
+        return os.path.dirname(path)
+    recent = [os.path.dirname(p) for p in load_state()['recent']]
+    return recent[0] if recent and os.path.isdir(recent[0]) and Path.cwd() in (Path.home(), Path(Path.cwd().anchor)) else str(Path.cwd())
 
 
 # ---------------------------------------------------------------------------------------------
@@ -723,7 +818,7 @@ class Session:
 
     def list_found(self):
         return self.found and {'root': str(self.found.root), 'left_out': core.left_out(self.found), 'bags': [
-            dict(b._asdict(), path=str(b.path), place=str(core.export_name(b, self.found.root))) for b in self.found.bags]}
+            dict(b._asdict(), path=str(b.path), place=core.export_name(b, self.found.root).as_posix()) for b in self.found.bags]}
 
     def plan_batch(self, bags=(), target=None, formats=(), binary='files', array_columns=32, guess=True, msgs=(), force=False):
         """Checks the settings of the page. Returns ([(bag, folder for its export)], choices, force, target, the same as a command)."""
@@ -841,7 +936,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if what == 'state':
             job = session.job
             return self.send(200, {'version': core.__version__, 'folder': str(Path.cwd()), 'home': str(Path.home()), 'can_show': can_show_folders(),
-                                   'bag': session.overview, 'found': session.list_found(), 'job': job and job.as_dict()})
+                                   'bag': session.overview, 'found': session.list_found(), 'job': job and job.as_dict(),
+                                   'given': self.server.window and self.server.window.given()})
         if what == 'job':
             return self.send(200, session.job.as_dict() if session.job else None)
         if what == 'folder':
@@ -872,6 +968,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if what == 'batch-command':
                 return self.send(200, {'command': plan[-1], 'earlier': session.earlier(*plan)})
             return self.send(200, session.start('batch', session.export_batch, {k: v for k, v in q.items() if k not in ('bags', 'force')}, *plan))
+        if what == 'window' and self.server.window:
+            return self.send(200, self.server.window.message(q))
         if what == 'stop':
             if session.job:
                 session.job.stop = True
@@ -905,7 +1003,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def send_page(self):
         nonce = secrets.token_urlsafe(16)
-        page = PAGE.read_text('utf-8').replace('<script>', '<script nonce="%s">' % nonce)
+        page = PAGE.read_text('utf-8').replace('<script>', '<script nonce="%s">%s' % (nonce, 'window.ros2bag2csv = {};' if self.server.window else ''))
+        self.server.shown.set()
         self.send(200, page.encode(), 'text/html; charset=utf-8', {'Content-Security-Policy': (
             "default-src 'none'; script-src 'nonce-%s'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self'; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % nonce)})
@@ -936,6 +1035,8 @@ def make_server(port=PORT):
                 raise
     server.key = secrets.token_urlsafe(16)
     server.session = Session()
+    server.window = None  # what shows the page, if that is the app for Windows
+    server.shown = threading.Event()  # is the page there?
     return server
 
 
@@ -958,7 +1059,9 @@ def main(argv=None):
     screen = os.name == 'nt' or sys.platform == 'darwin' or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')
     if screen and not remote and not args.no_browser:
         webbrowser.open(address)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    for name in ('SIGTERM', 'SIGBREAK'):  # the second one is from Windows
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: sys.exit(0))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

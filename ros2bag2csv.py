@@ -48,7 +48,7 @@ except ImportError:  # Windows
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-__version__ = '1.1.0'
+__version__ = '1.2.0'
 
 EXIT_OK, EXIT_ERROR, EXIT_INCOMPLETE, EXIT_INTERRUPTED = 0, 1, 3, 130
 NS = 10 ** 9
@@ -937,8 +937,8 @@ class Workspace:
         atexit.register(self.close)
 
     def file(self, name, size):
-        bases = [tempfile.gettempdir(), '/var/tmp', os.getcwd()]
-        if size > 500e6:  # /tmp is often kept in memory
+        bases = [tempfile.gettempdir()] + ([] if os.name == 'nt' else ['/var/tmp']) + [os.getcwd()]
+        if size > 500e6 and os.name != 'nt':  # /tmp is often kept in memory
             bases = bases[1:] + bases[:1]
         for base in bases:
             try:
@@ -977,6 +977,10 @@ class Unpacker:
                 break
             else:
                 if not shutil.which(self.program):
+                    if os.name == 'nt':
+                        python = quoted_for_powershell(python_with_console())
+                        raise BagError('This bag is %s compressed. Install what reads it and try again:  %s%s -m pip install %s'
+                                       % (self.program, '& ' if python[0] in '"\'' else '', python, self.modules[-1].split('.')[0]))
                     raise BagError('This bag is %s compressed. Install one of these and try again: %s, or the "%s" program (sudo apt install %s).'
                                    % (self.program, self.install, self.program, self.program))
                 self._open = False
@@ -3990,30 +3994,59 @@ def missed_topics(bag, include, exclude=()):
 
 def check_out_dir(options):
     out = options.out_dir
-    if out.exists() and not out.is_dir():
-        raise BagError('%s is a file, not a folder.' % out)
+    there = next((p for p in (out, *out.parents) if p.exists()), None)
+    if there and not there.is_dir():
+        raise BagError('%s is a file, not a folder.' % there)
     if out.is_dir() and any(out.iterdir()) and not options.force:
         raise BagError('%s already has files in it. Choose another folder, or add --force to replace files of the same name.' % out)
+
+
+def held_by_windows(folder):
+    """A mutex that belongs to this folder, as a function that gives it back. Windows does the same when the program ends."""
+    import ctypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    name = os.path.normcase(os.path.realpath(str(folder)))
+    handle = kernel.CreateMutexW(None, 0, 'Global\\ros2bag2csv-' + hashlib.sha256(name.encode('utf-8', 'surrogatepass')).hexdigest())
+    error = ctypes.get_last_error()
+    if handle and error != 183:  # ERROR_ALREADY_EXISTS
+        return lambda: kernel.CloseHandle(handle)
+    if handle:
+        kernel.CloseHandle(handle)
+    if handle or error == 5:  # ERROR_ACCESS_DENIED: it belongs to another user
+        raise BlockingIOError
+    raise ctypes.WinError(error)
+
+
+def held_by_unix(folder):
+    """A lock on the folder itself, as a function that gives it back."""
+    held = os.open(str(folder), os.O_RDONLY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(held)
+        raise
+    return lambda: os.close(held)
 
 
 @contextlib.contextmanager
 def claimed(out):
     """Makes a folder and keeps other exports out of it for as long as this one runs. If the program ends in between, the system ends the claim."""
-    new, held = not out.exists(), None
+    new, release = not out.exists(), None
     out.mkdir(parents=True, exist_ok=True)
     try:
-        if fcntl:
-            try:
-                held = os.open(str(out), os.O_RDONLY)
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise BagError('Another export is writing to %s. Wait until it is finished, or choose another folder.' % out) from None
-            except OSError:  # not every disk can do this
-                pass
+        try:
+            release = held_by_unix(out) if fcntl else held_by_windows(out)
+        except BlockingIOError:
+            raise BagError('Another export is writing to %s. Wait until it is finished, or choose another folder.' % out) from None
+        except OSError:  # not every disk can do this
+            pass
         yield
     finally:
-        if held is not None:
-            os.close(held)
+        if release:
+            release()
         if new:
             with contextlib.suppress(OSError):  # only works if nothing was written
                 out.rmdir()
@@ -4300,6 +4333,13 @@ def is_bag_folder(folder, names):
     return bool(names) and one_recording(names, Path(folder).name)
 
 
+def is_junction(path):
+    """Is this a link to a folder that Windows makes without special rights? Before Python 3.12, os.walk() goes through these, also in circles."""
+    with contextlib.suppress(OSError):
+        return getattr(os.lstat(str(path)), 'st_reparse_tag', 0) == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+    return False
+
+
 def find_bags(folder):
     """All bags in a folder and the folders below it."""
     root = Path(os.path.abspath(os.path.expanduser(str(folder))))
@@ -4310,7 +4350,7 @@ def find_bags(folder):
     bags, unreadable, empty = [], [], []
 
     def title(path):
-        return root.name if path == root else str(path.relative_to(root))
+        return root.name if path == root else path.relative_to(root).as_posix()
 
     def add(path, parts):
         with contextlib.suppress(OSError):  # removed in the meantime
@@ -4324,7 +4364,7 @@ def find_bags(folder):
             unreadable.append(title(here))
             folders[:] = []
             continue
-        folders[:] = [f for f in folders if not f.startswith('.')]
+        folders[:] = [f for f in folders if not f.startswith('.') and not is_junction(here / f)]
         names = [f for f in names if not f.startswith('.')]
         files = [f for f in names if BAG_FILE.search(f) and os.path.isfile(str(here / f))]
         files = unpacked(files)
@@ -4661,6 +4701,7 @@ def command_export_all(args):
     plan = list(zip(search.bags, export_places(search, target)))
     for pattern in args.without or ():
         names = [b.title for b in search.bags]
+        pattern = pattern.replace(os.sep, '/')  # the titles have / on Windows too
         hits = [pattern] if pattern in names else [t for t in names if fnmatch.fnmatchcase(t, pattern)]  # a name may contain [ or *
         if not hits:
             raise BagError('No bag matches "%s". There are:\n%s' % (pattern, '\n'.join('  ' + b.title for b in search.bags)))
@@ -4992,6 +5033,7 @@ def typed_path(text):
         text = text[2:].strip()
     if text.startswith('file://'):
         text = urllib.parse.unquote(text[7:])
+        text = text[1:] if re.match('/[A-Za-z]:', text) else text  # file:///C:/data
     elif len(text) > 1 and text[0] == text[-1] and text[0] in '"\'':
         text = text[1:-1]
     elif os.name != 'nt' and not os.path.exists(os.path.expanduser(text)):
@@ -5054,10 +5096,26 @@ def unused(folder):
     return path
 
 
+def python_with_console():
+    """This Python. The desktop app for Windows runs in the one that shows no texts."""
+    path = Path(sys.executable)
+    other = path.with_name('python.exe')
+    return str(other if path.name.lower() == 'pythonw.exe' and other.is_file() else path)
+
+
+def quoted_for_powershell(word):
+    """A word for PowerShell. Where that is possible, the old command prompt understands it too."""
+    if re.match(r'(-[\w-]*|[\w/\\.*?][\w/\\.*?:=+-]*)$', word):
+        return word
+    if not re.search(r'["$`%\u201c-\u201e]|\\$', word):
+        return '"%s"' % word
+    return "'%s'" % re.sub("(['\u2018-\u201b])", r'\1\1', word)  # PowerShell takes the curly ones for quotes too
+
+
 def shell_command(words):
     """The words as a command line that can be pasted."""
     if os.name == 'nt':
-        return 'py ' + subprocess.list2cmdline(words)
+        return ('py ' if shutil.which('py') else 'python ') + ' '.join(quoted_for_powershell(w) for w in words)
     return 'python3 ' + ' '.join(shlex.quote(w) for w in words)
 
 

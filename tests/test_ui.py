@@ -4,7 +4,6 @@ import http.client
 import json
 import math
 import os
-import shlex
 import signal
 import sqlite3
 import subprocess
@@ -15,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
-from bagkit import make_mcap, pose_mcap, read_mcap, T0, Cdr, imu_like, make_db, pose, pose_bag, read_csv
+from bagkit import command_words, make_mcap, pose_mcap, read_mcap, T0, Cdr, imu_like, make_db, pose, pose_bag, read_csv
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'ros2bag2csv_ui.py'
 POSE, CHAT, WHEEL = (['/robot/pose', 'geometry_msgs/msg/PoseStamped'], ['/chatter', 'std_msgs/msg/String'],
@@ -189,7 +188,7 @@ def test_the_shown_command_does_the_same_export(page, tmp_path, run):
     done = page.export([POSE, WHEEL], tmp_path / 'from page', formats=['csv', 'jsonl'], start='0.5', end='1.25', binary='skip')['result']
     assert done['messages'] == 151 and done['out'] == str(tmp_path / 'from page') and done['guessed'] == ['/wheel']
     assert {t['topic']: t['exported'] for t in done['topics']} == {'/robot/pose': 76, '/wheel': 75}
-    words = shlex.split(done['command'])
+    words = command_words(done['command'])
     assert words[1].endswith('ros2bag2csv.py')
     words[words.index('-o') + 1] = str(tmp_path / 'from command')
     run(*words[2:])
@@ -210,7 +209,7 @@ def test_the_command_can_be_seen_before_the_export(page, tmp_path):
 def test_every_option_reaches_the_command(page, tmp_path, run, options):
     page.open(mixed_bag(tmp_path / 'b.db3', 60))
     done = page.export(options.pop('topics', [POSE, WHEEL]), tmp_path / 'a', **options)['result']
-    words = shlex.split(done['command'])
+    words = command_words(done['command'])
     words[words.index('-o') + 1] = str(tmp_path / 'b')
     run(*words[2:])
     assert tables(tmp_path / 'a') == tables(tmp_path / 'b')
@@ -220,7 +219,7 @@ def test_every_option_reaches_the_command(page, tmp_path, run, options):
 def test_topics_without_messages_are_reported_as_by_the_command(page, tmp_path, run, names):
     text = 'std_msgs/msg/String'
     page.open(make_db(tmp_path / 'b.db3', [(n, text) for n in ('/a', '/b', '/c', '/silent')], [(i % 3, T0 + i, Cdr().string('x').done()) for i in range(9)]))
-    words = shlex.split(page.export([[n, text] for n in names], tmp_path / 'a')['result']['command'])
+    words = command_words(page.export([[n, text] for n in names], tmp_path / 'a')['result']['command'])
     words[words.index('-o') + 1] = str(tmp_path / 'b')
     run(*words[2:])
     reports = [json.loads((tmp_path / x / 'export_report.json').read_text())['topics'] for x in 'ab']
@@ -442,7 +441,7 @@ def test_guessed_fields_can_be_named(page, tmp_path, run):
     assert 'drive_state' in [f['path'] for f in view['fields']] and 'drive_state' in [n['field'] for n in view['names']]
     done = page.export([WHEEL], bag['out'])['result']
     assert read_csv(Path(bag['out']) / 'wheel.csv')[0]['drive_state'] == 'IDLE' and not done['guessed']
-    words = shlex.split(done['command'])
+    words = command_words(done['command'])
     words[words.index('-o') + 1] = str(tmp_path / 'again')
     run(*words[2:])
     assert (tmp_path / 'again' / 'wheel.csv').read_bytes() == (Path(bag['out']) / 'wheel.csv').read_bytes()
@@ -493,7 +492,8 @@ def test_the_program_prints_its_address_and_cleans_up(tmp_path):
     path.write_bytes(path.read_bytes()[:100000])
     (tmp_path / 'tmp').mkdir()
     env = dict(os.environ, TMPDIR=str(tmp_path / 'tmp'), PYTHONDONTWRITEBYTECODE='1')
-    p = subprocess.Popen([sys.executable, str(SCRIPT), str(path), '--no-browser', '--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True)
+    p = subprocess.Popen([sys.executable, str(SCRIPT), str(path), '--no-browser', '--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True,
+                         creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
     try:
         line = next(line for line in p.stdout if 'http://' in line)
         address, key = line.split('http://127.0.0.1:')[1].split()[0].split('/#')
@@ -505,7 +505,7 @@ def test_the_program_prints_its_address_and_cleans_up(tmp_path):
             time.sleep(0.05)
         assert state['bag']['damage'] and list((tmp_path / 'tmp').iterdir())
     finally:
-        p.send_signal(signal.SIGTERM)
+        p.send_signal(getattr(signal, 'CTRL_BREAK_EVENT', signal.SIGTERM))
         rest = p.communicate(timeout=10)[0]
     assert p.returncode == 0 and 'Traceback' not in rest
     assert not list((tmp_path / 'tmp').iterdir())
@@ -719,7 +719,7 @@ def test_mcap_bags_are_in_the_list_too(page, tmp_path, run):
     assert (tmp_path / 'out' / 'new_export' / 'chatter.csv').exists()
     got = page.post('batch-command', **body)
     assert {e[0] for e in got['earlier'].values()} == {'same'} and '/status (json)' in got['earlier'][str(root / 'mixed.mcap')][1]
-    assert run(*shlex.split(got['command'])[2:])[0] == 3  # the same command finds the same exports
+    assert run(*command_words(got['command'])[2:])[0] == 3  # the same command finds the same exports
 
 
 def test_an_mcap_export_in_the_window_counts_as_done(page, tmp_path):
@@ -796,6 +796,7 @@ def test_a_folder_that_lost_its_recording_is_named(page, tmp_path):
     assert 'no recording: run' in page.wait()['result']['found']['left_out'][0]
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows does not move a file that is open')
 def test_the_list_opens_after_the_open_bag_was_moved(page, tmp_path):
     path = pose_bag(tmp_path / 'inbox' / 'run.db3', 5)
     page.open(path)
@@ -873,7 +874,7 @@ def test_names_that_are_not_text_or_look_like_an_option(page, tmp_path, run):
     page.post('batch', **body)
     assert states(page.wait()) == dict.fromkeys(names, 'done')
     command = page.post('batch-command', **batch(page, tmp_path / 'x', names[1:], target=str(tmp_path / 'out')))['command']
-    assert run(*shlex.split(command)[2:])[0] == 0
+    assert run(*command_words(command)[2:])[0] == 0
     assert not (tmp_path / 'out' / '-x_export').exists() and (tmp_path / 'out' / 'b_export').exists()
 
 
@@ -894,7 +895,7 @@ def test_the_shown_command_exports_the_same_bags(page, tmp_path, run, options):
     command = page.post('batch-command', **body)['command']
     page.post('batch', **body)
     assert page.wait()['result']['command'] == command
-    words = shlex.split(command)[2:]
+    words = command_words(command)[2:]
     words[words.index('-o') + 1] = str(tmp_path / 'from command')
     assert run(*words)[0] == 0
     assert tables(tmp_path / 'from page') == tables(tmp_path / 'from command') != {}

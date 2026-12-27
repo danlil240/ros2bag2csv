@@ -6,6 +6,9 @@ hide behind an identical encoding bug.
 """
 import csv
 import json
+import os
+import re
+import shlex
 import sqlite3
 import struct
 import zlib
@@ -347,3 +350,24 @@ def read_csv(path):
 
 def read_jsonl(path):
     return [json.loads(line) for line in Path(path).read_text().splitlines()]
+
+
+def folder_link(link, target):
+    """A link to a folder. On Windows a junction, because symbolic links need special rights there."""
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target)
+
+
+def command_words(command):
+    """The words of a shown command, as the shell of this system reads them."""
+    if os.name != 'nt':
+        return shlex.split(command)
+    return [double or single.replace("''", "'") or plain for double, single, plain in re.findall(r"""(?:"([^"]*)"|'((?:[^']|'')*)'|(\S+))(?:\s+|$)""", command)]
+
+
+def random_bytes(rng, count):
+    """rng.randbytes(), which came with Python 3.9."""
+    return rng.getrandbits(count * 8).to_bytes(count, 'little')

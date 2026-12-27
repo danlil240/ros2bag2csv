@@ -3,7 +3,7 @@ import math
 import random
 
 import pytest
-from bagkit import T0, Cdr, imu_like, make_db, read_csv
+from bagkit import T0, Cdr, imu_like, make_db, random_bytes, read_csv
 
 
 def column_of(rows, want, tol=0.0):
@@ -92,7 +92,7 @@ def test_variable_number_arrays_of_an_unknown_type(tmp_path, run):
 
 def test_bytes_without_structure_are_kept_as_raw_hex(tmp_path, run):
     rng = random.Random(3)
-    data = [b'\0\1\0\0' + rng.randbytes(rng.randint(30, 60)) for _ in range(40)]
+    data = [b'\0\1\0\0' + random_bytes(rng, rng.randint(30, 60)) for _ in range(40)]
     code, text, rows = export_unknown(tmp_path, run, [(0, T0 + i, d) for i, d in enumerate(data)])
     assert code == 3
     joined = [''.join(r.values()) for r in rows]

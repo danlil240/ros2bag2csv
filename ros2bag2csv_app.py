@@ -20,6 +20,9 @@ import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if os.name == 'nt' and __name__ == '__main__':  # there the window is made with other tools
+    import ros2bag2csv_windows
+    sys.exit(ros2bag2csv_windows.main())
 try:
     import gi
     for name, version in {'Gtk': '3.0', 'Gdk': '3.0', 'WebKit2': '4.1', 'JavaScriptCore': '4.1'}.items():
@@ -37,63 +40,12 @@ except (ImportError, ValueError) as e:
              '  Without them, the same page opens in the browser:  python3 "%s"' % (e, HERE / 'ros2bag2csv_ui.py'))
 
 import ros2bag2csv_ui as ui  # noqa: E402
-from ros2bag2csv_ui import core  # noqa: E402
+from ros2bag2csv_ui import NAME, core, data_home, load_state, save_state, state_file, whole_bag  # noqa: E402, F401
 
-NAME = 'ros2bag2csv'
 APP_ID = 'org.ros2bag2csv.App'
 KINDS = {'application/x-ros2-bag': '*.db3', 'application/x-mcap': '*.mcap'}
 ICON = HERE / 'ros2bag2csv.svg'
 URI_LIST = 'text/uri-list'
-
-
-# ---------------------------------------------------------------------------------------------
-# What is remembered between starts
-# ---------------------------------------------------------------------------------------------
-
-def data_home():
-    return Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
-
-
-def state_file():
-    return data_home() / NAME / 'app.json'
-
-
-def load_state():
-    """{recent: paths, size: [width, height], maximized, target: {on, folder}}. Anything strange in the file is ignored."""
-    try:
-        got = json.loads(state_file().read_text('utf-8'))
-    except (OSError, ValueError):
-        got = {}
-    got = got if isinstance(got, dict) else {}
-    recent, size, target = got.get('recent'), got.get('size'), got.get('target')
-    target = target if isinstance(target, dict) else {}
-    folder = target.get('folder') if isinstance(target.get('folder'), str) else ''
-    good_size = isinstance(size, list) and len(size) == 2 and all(type(n) is int and 300 <= n <= 10000 for n in size)
-    return {'recent': [p for p in recent if isinstance(p, str)][:8] if isinstance(recent, list) else [],
-            'size': size if good_size else [1240, 820], 'maximized': got.get('maximized') is True,
-            'target': {'on': target.get('on') is True and bool(folder), 'folder': folder}}  # where exports go; off: next to the bag
-
-
-def save_state(**changes):
-    path = state_file()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        part = path.with_name(path.name + '.part')
-        part.write_text(json.dumps(dict(load_state(), **changes), indent=2, ensure_ascii=False) + '\n', 'utf-8')
-        os.replace(str(part), str(path))
-    except OSError as e:
-        core.warn('The settings of the app could not be saved: %s' % e)
-
-
-def whole_bag(path):
-    """The folder of the bag if this is one of its files, else the path itself."""
-    path = Path(os.path.abspath(path))
-    if core.BAG_FILE.search(path.name) and path.is_file():
-        with contextlib.suppress(core.BagError, OSError):
-            parts = [p.name for p in core.bag_files(path.parent)[1]]  # a converted copy in the same folder is not part of the bag
-            if ui.list_folder(str(path.parent))['is_bag'] and (path.name in parts or path.name.rsplit('.', 1)[0] in parts):
-                return str(path.parent)
-    return str(path)
 
 
 def desktop_settings():
@@ -199,7 +151,7 @@ class Window(Gtk.ApplicationWindow):
             self.header.set_subtitle(self.path)
             self.home.set_visible(bool(self.path))
         elif message['what'] == 'recent':
-            save_state(recent=[message['path']] + [p for p in load_state()['recent'] if p != message['path']][:7])
+            ui.remember_bag(message['path'])
         elif message['what'] == 'target':
             if 'target' in message:
                 save_state(target=message['target'])
@@ -237,10 +189,7 @@ class Window(Gtk.ApplicationWindow):
 
     def start_folder(self):
         """Where dialogs and the list of bags begin: beside the last bag, unless the app was started in some folder."""
-        if self.path:
-            return os.path.dirname(self.path)
-        recent = [os.path.dirname(p) for p in load_state()['recent']]
-        return recent[0] if recent and os.path.isdir(recent[0]) and Path.cwd() in (Path.home(), Path('/')) else str(Path.cwd())
+        return ui.start_folder(self.path)
 
     def open(self, path):
         if self.busy():

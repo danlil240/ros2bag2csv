@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 
 import pytest
-from bagkit import T0, Cdr, imu_like, make_db, make_mcap, pose, pose_bag, pose_mcap, read_csv
+from bagkit import T0, Cdr, folder_link, imu_like, make_db, make_mcap, pose, pose_bag, pose_mcap, read_csv
 
 
 def field(tmp_path):
@@ -79,7 +79,7 @@ def test_a_bag_folder_that_is_called_like_a_file(ros2bag2csv, tmp_path):
 
 def test_links_do_not_lead_in_circles(ros2bag2csv, tmp_path):
     root = field(tmp_path)
-    (root / 'monday' / 'again').symlink_to(root)
+    folder_link(root / 'monday' / 'again', root)
     assert len(ros2bag2csv.find_bags(root).bags) == 4
 
 
@@ -118,7 +118,7 @@ def test_closed_folders_are_named(ros2bag2csv, tmp_path):
     finally:
         (root / 'closed').chmod(0o755)
         (root / 'half').chmod(0o755)
-    assert search.unreadable == (['closed', 'half'] if os.getuid() else [])
+    assert search.unreadable == (['closed', 'half'] if getattr(os, 'getuid', int)() else [])  # Windows has no such permissions
 
 
 def test_a_folder_that_is_not_there(ros2bag2csv, tmp_path):
@@ -142,10 +142,13 @@ def test_exports_go_next_to_each_bag_or_keep_the_subfolders(ros2bag2csv, tmp_pat
 def test_bags_with_the_same_name_do_not_share_a_folder(ros2bag2csv, tmp_path):
     pose_bag(tmp_path / 'x' / 'run_1' / 'run_1_0.db3', 5)
     pose_bag(tmp_path / 'x' / 'run_1.db3', 7)
-    pose_bag(tmp_path / 'x' / 'RUN_1.db3', 9)  # the same name on some disks
+    expected = {'run_1': 10, 'run_1.db3': 14}
+    if not (tmp_path / 'x' / 'RUN_1.db3').exists():  # the same name on some disks, such as those of Windows
+        pose_bag(tmp_path / 'x' / 'RUN_1.db3', 9)
+        expected['RUN_1.db3'] = 18
     done = export_all(ros2bag2csv, tmp_path / 'x')
-    assert len({str(r['out']).lower() for r in done.values()}) == 3
-    assert {t: r['messages'] for t, r in done.items()} == {'run_1': 10, 'run_1.db3': 14, 'RUN_1.db3': 18}
+    assert len({str(r['out']).lower() for r in done.values()}) == len(expected)
+    assert {t: r['messages'] for t, r in done.items()} == expected
     assert {r['state'] for r in export_all(ros2bag2csv, tmp_path / 'x').values()} == {'before'}
 
 
@@ -293,7 +296,7 @@ def test_both_kinds_of_bags_are_exported_alike(ros2bag2csv, tmp_path):
         pose_mcap(root / 'new' / 'run_1' / part, 7)
     pose_mcap(root / 'loose.mcap', 7)
     done = export_all(ros2bag2csv, root, tmp_path / 'out')
-    assert {t: (r['state'], r['messages'], str(r['out'].relative_to(tmp_path / 'out'))) for t, r in done.items()} == {
+    assert {t: (r['state'], r['messages'], r['out'].relative_to(tmp_path / 'out').as_posix()) for t, r in done.items()} == {
         'loose.mcap': ('done', 14, 'loose_export'), 'new/run_1': ('done', 28, 'new/run_1_export'), 'old/run_1': ('done', 14, 'old/run_1_export')}
     assert (done['loose.mcap']['out'] / 'chatter.csv').read_bytes() == (done['old/run_1']['out'] / 'chatter.csv').read_bytes()
     assert {r['state'] for r in export_all(ros2bag2csv, root, tmp_path / 'out').values()} == {'before'}
@@ -445,7 +448,7 @@ def test_an_unfinished_export_of_another_bag_is_not_replaced(ros2bag2csv, tmp_pa
 def test_a_moved_or_linked_folder_keeps_its_exports(ros2bag2csv, tmp_path):
     root = field(tmp_path)
     export_all(ros2bag2csv, root)
-    (tmp_path / 'link').symlink_to(root)
+    folder_link(tmp_path / 'link', root)
     assert {r['state'] for r in export_all(ros2bag2csv, tmp_path / 'link').values()} == {'before'}
     (tmp_path / 'link').unlink()
     root.rename(tmp_path / 'archive')
@@ -668,9 +671,9 @@ def test_replacing_leaves_nothing_of_the_old_export(ros2bag2csv, tmp_path, monke
         assert (out / 'old.csv').exists()  # nothing is removed before there is something new
     result = export_all(ros2bag2csv, tmp_path / 'x', force=not stopped)['run.db3']
     assert result['state'] == 'done' and len(read_csv(out / 'cam.csv')) == 4
-    left = {str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()}
+    left = {p.relative_to(out).as_posix() for p in out.rglob('*') if p.is_file()}
     pictures = {r['data'] for r in read_csv(out / 'cam.csv')}
-    assert len(pictures) == 4 and left == {'export_report.json', 'new.csv', 'both.csv', 'cam.csv'} | pictures | {str(p.relative_to(out)) for p in mine}
+    assert len(pictures) == 4 and left == {'export_report.json', 'new.csv', 'both.csv', 'cam.csv'} | pictures | {p.relative_to(out).as_posix() for p in mine}
 
 
 def test_what_could_not_be_decoded_earlier_goes_too(ros2bag2csv, tmp_path):

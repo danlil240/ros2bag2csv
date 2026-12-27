@@ -5,7 +5,7 @@ import shutil
 import sqlite3
 
 import pytest
-from bagkit import T0, Cdr, make_db, pose, pose_bag, read_csv
+from bagkit import T0, Cdr, make_db, pose, pose_bag, random_bytes, read_csv
 
 PAGE = 4096
 
@@ -112,7 +112,7 @@ def test_random_garbage_never_produces_wrong_messages(tmp_path, run):
     for _ in range(12):
         page = rng.randrange(4, len(data) // PAGE)
         if page + 1 != topics:
-            data[page * PAGE:page * PAGE + 300] = rng.randbytes(300)
+            data[page * PAGE:page * PAGE + 300] = random_bytes(rng, 300)
     bag.write_bytes(data)
     out = tmp_path / 'out'
     assert run('recover', bag, '-o', out)[0] in (0, 3)
@@ -250,7 +250,9 @@ def test_export_of_a_split_bag_uses_what_only_the_damaged_file_has(tmp_path, run
 def test_damage_that_only_shows_while_reading_is_repaired_too(tmp_path, run):
     bag = mixed_bag(tmp_path / 'b_0.db3')
     data = bag.read_bytes()
-    inside = data.index(bytes((0 + k) % 251 + 1 for k in range(6000, 6100))) // PAGE  # an overflow page of the first image
+    pixels = bytes(k % 251 + 1 for k in range(6000, 6100))
+    pages = [data[i:i + PAGE] for i in range(0, len(data), PAGE)]
+    inside = next(i for i, page in enumerate(pages) if page[0] == 0 and pixels in page)  # an overflow page of an image. Some versions of SQLite leave old pixels in other pages too
     patch(bag, inside * PAGE, bytes(PAGE))
     code, text = run('export', bag, '-o', tmp_path / 'out')
     assert code == 3

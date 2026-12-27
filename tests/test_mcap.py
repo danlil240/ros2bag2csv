@@ -6,7 +6,7 @@ import random
 import struct
 
 import pytest
-from bagkit import (MAGIC, T0, Cdr, imu_like, make_db, make_mcap, pose, pose_bag, pose_mcap, read_csv, read_jsonl, read_mcap,
+from bagkit import (MAGIC, T0, Cdr, imu_like, make_db, make_mcap, pose, pose_bag, pose_mcap, random_bytes, read_csv, read_jsonl, read_mcap,
                     record, records, text)
 
 WHEEL = ('my_robot_msgs/msg/WheelState', 'ros2msg',
@@ -181,7 +181,7 @@ def test_the_programs_unpack_as_well_as_the_modules(tmp_path, ros2bag2csv, monke
         pytest.skip('needs the zstd program')
     monkeypatch.setattr(ros2bag2csv.Zstd, 'modules', ())
     monkeypatch.setattr(ros2bag2csv.Zstd, '_open', None)
-    raw = random.Random(1).randbytes(300_000)
+    raw = random_bytes(random.Random(1), 300_000)
     packed = zstd.compress(raw)
     assert ros2bag2csv.Zstd.partly(packed) == (raw, None)
     part, problem = ros2bag2csv.Zstd.partly(packed[:len(packed) // 2])
@@ -321,7 +321,7 @@ def test_a_damaged_chunk_loses_only_its_own_messages(tmp_path, run, which, junk,
     original = read_mcap(bag)
     _, pos, _, stop = chunks(bag)[which]
     size = (stop - pos) // 3
-    patch(bag, pos + size, bytes(size) if junk == 'zeros' else random.Random(which).randbytes(size))
+    patch(bag, pos + size, bytes(size) if junk == 'zeros' else random_bytes(random.Random(which), size))
     code, said = run('info', bag, '--check')
     assert code == 3 and 'damaged' in said
     code, said = run('recover', bag, '-o', tmp_path / 'out')
@@ -433,7 +433,7 @@ def test_message_data_that_looks_like_records_is_not_taken_for_some(tmp_path, ru
     for n in range(6):
         damaged = bytearray(whole[:int(len(whole) * 0.8)])
         at = rng.randrange(1000, len(damaged) - 3000)
-        damaged[at:at + 1500] = bytes(1500) if n % 2 else rng.randbytes(1500)
+        damaged[at:at + 1500] = bytes(1500) if n % 2 else random_bytes(rng, 1500)
         bag.write_bytes(damaged)
         assert run('recover', bag, '-o', tmp_path / ('out%d' % n))[0] == 3
         got = read_mcap(tmp_path / ('out%d' % n) / bag.name)
@@ -466,7 +466,7 @@ def test_random_damage_never_crashes_and_never_invents(tmp_path, run):
         data = bytearray(whole)
         for _ in range(rng.randint(1, 6)):
             at, size = rng.randrange(len(data)), rng.choice([1, 4, 40, 700])
-            data[at:at + size] = rng.choice([bytes(size), rng.randbytes(size), b''])
+            data[at:at + size] = rng.choice([bytes(size), random_bytes(rng, size), b''])
         bag.write_bytes(data)
         out = tmp_path / ('out%d' % seed)
         code, said = run('recover', bag, '-o', out)
@@ -810,4 +810,4 @@ def test_a_folder_that_cannot_be_written_gives_a_message(tmp_path, run):
     pose_mcap(tmp_path / 'b_0.mcap')
     (tmp_path / 'file').write_text('x')
     code, said = run('export', tmp_path / 'b_0.mcap', '-o', tmp_path / 'file' / 'out')
-    assert code == 1 and 'Error: Not a directory' in said
+    assert code == 1 and '%s is a file, not a folder' % (tmp_path / 'file') in said

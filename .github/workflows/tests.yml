@@ -10,9 +10,13 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux, with the desktop app
-    runs-on: ubuntu-latest
+    name: Linux, with the desktop app, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]  # their GLib versions differ in what the app needs
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y xvfb dbus zstd python3-pytest python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1

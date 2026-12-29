@@ -31,9 +31,10 @@ try:
     if not hasattr(WebKit2.UserContentManager, 'register_script_message_handler_with_reply'):
         raise ImportError('WebKitGTK 2.40 or newer is needed')
     try:
+        gi.require_version('GLibUnix', '2.0')
         from gi.repository import GLibUnix
         on_signal = GLibUnix.signal_add
-    except ImportError:  # before GLib 2.80
+    except (ImportError, ValueError, AttributeError):  # older GLib has no GLibUnix, and 2.80.0 (Ubuntu 24.04) has it without signal_add
         on_signal = GLib.unix_signal_add
 except (ImportError, ValueError) as e:
     sys.exit('The app needs GTK and WebKit for this Python (%s).\n  On Ubuntu or Debian:  sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1\n'

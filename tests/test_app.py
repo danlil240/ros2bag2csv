@@ -529,6 +529,11 @@ def test_missing_packages_are_named():
     assert p.returncode == 1 and 'gir1.2-webkit2-4.1' in p.stdout and 'ros2bag2csv_ui.py' in p.stdout and 'Traceback' not in p.stdout
 
 
+def test_the_app_loads_without_warnings():
+    p = subprocess.run([sys.executable, str(SCRIPT), '--help'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
+    assert p.returncode == 0 and p.stderr == ''
+
+
 @pytest.mark.skipif(not shutil.which('dbus-run-session'), reason='needs dbus-run-session')
 def test_a_second_start_uses_the_running_app(screen, tmp_path):
     first, second = bag(tmp_path, 'first'), bag(tmp_path, 'second')
